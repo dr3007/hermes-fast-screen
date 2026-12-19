@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.DS_Store
+browser/*.app/
+bench/*.txt
+bench/*.jsonl
+bench/runs/
+*.mp4

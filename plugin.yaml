@@ -1,0 +1,11 @@
+name: fast-screen
+label: "Fast screen lane"
+version: "0.1.0"
+manifest_version: 2
+kind: standalone
+provides_tools:
+  - screen_task
+provides_hooks: []
+description: "One-goal computer use: a small streamed planner (gpt-6-luna on the ChatGPT subscription) acts through Hermes's computer_use backend, holding delete/pay/buy/send/password steps for confirmation. Design credit: Freefall (walidboulanouar/freefall, MIT)."
+author: dr3007
+license: MIT

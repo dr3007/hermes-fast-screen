@@ -1,0 +1,22 @@
+#!/bin/sh
+# Run a script with the same Python and import path as the installed `hermes` command (the lane imports Hermes's
+# computer_use backend, approval gate and Bot Screen lease). Overrides: HERMES_PYTHON, HERMES_AGENT_DIR.
+set -eu
+H="$(command -v hermes || true)"
+PY="${HERMES_PYTHON:-}"
+if [ -z "$PY" ] && [ -n "$H" ]; then
+  PY="$(sed -n 's/^exec \([^ ]*python3[0-9.]*\) .*/\1/p' "$H" | head -1)"
+fi
+[ -n "$PY" ] || { echo "hrun: set HERMES_PYTHON to the python3 your hermes install uses" >&2; exit 2; }
+AGENT="${HERMES_AGENT_DIR:-$HOME/.hermes/hermes-agent}"
+[ -d "$AGENT" ] || { echo "hrun: set HERMES_AGENT_DIR to your hermes-agent source folder" >&2; exit 2; }
+exec "$PY" -I -c "
+import os, sys, runpy
+os.environ.pop('PYTHONHOME', None); os.environ.pop('PYTHONPATH', None); os.environ.pop('VIRTUAL_ENV', None)
+sys.path.insert(0, sys.argv[1]); sys._hermes_pin_default_home = True
+import hermes_bootstrap
+os.environ.get('HERMES_HOME') or os.environ.__setitem__('HERMES_HOME', os.path.expanduser('~/.hermes'))
+script = sys.argv[2]; sys.argv = sys.argv[2:]
+sys.path.insert(0, os.path.dirname(os.path.abspath(script)))
+runpy.run_path(script, run_name='__main__')
+" "$AGENT" "$@"

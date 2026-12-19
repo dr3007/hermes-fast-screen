@@ -1,0 +1,1685 @@
+"""Fast lane for computer use: one goal in, one result out.
+
+Iris hands over a goal for one app window. A small planner (gpt-6-luna on the ChatGPT subscription) sees only
+the goal, the window's accessibility elements and a short log of what already ran: no chat history, no tool
+schemas. It writes one command per line; each line is checked by a deterministic safety gate and executed the
+moment it is complete, while the model keeps writing. After any action that changes the window, the rest of
+the stream is cut off and the planner gets a fresh view.
+
+Design credit: Freefall (walidboulanouar/freefall, MIT): streamed line commands, fresh small context,
+decision gate on every line, per-action clocks.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shlex
+import sys
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+from typing import Any, Optional
+
+from .llm import stream_chat
+from . import verify as _verify
+
+PLANNER = """You operate one app window for Iris. Each turn you get the GOAL, the window's accessibility elements as
+`[n] role "label" =value`, and the LOG of commands already run. Your commands are executed on the real window
+every turn, so you can always act; never apologise or explain.
+Reply with commands only, one per line, no prose, no numbering, no code fences:
+note "fact"          remember a value you will need later (e.g. note "price SAR 49.67") before leaving a page;
+                     notes stay in the LOG, so never go back to re-read something you already noted
+click N
+type N "text"        replaces the field's content
+select N "option"    for pop-up menus / selects
+key COMBO            e.g. return, tab, cmd+l
+scroll down|up
+find "text"          search the WHOLE window for text and show each match with the items after it. On long pages
+                     the elements list holds only the first ~120 items and scrolling does not change it, so use
+                     find to read facts further down (e.g. find "Population"), not scroll.
+search N "text"      type text into search box N and press return (one step)
+ensure N on|off      set toggle N (Like, Subscribe, a checkbox) to on or off. Code checks its current state and
+                     clicks only if needed, so it is safe to repeat. Never use click on a toggle.
+app "Name"           switch to another app the GOAL names (e.g. app "Iris Test Browser")
+key cmd+w            closes the current tab/page (only when the GOAL asks to close it)
+password N           fill new-password field N with the browser's own suggested strong password (never type one)
+go "address"         open a web address in this browser tab (code uses the address bar and checks it loaded)
+wait                 the page is still loading
+To go to a site use go "site.com/path"; a blank/new tab is never a reason to fail.
+Another app named in the GOAL is reached only with app "Name", never by typing its name into a browser.
+(type never presses Enter: to submit a URL put key return on the next line; for a site's search box use search)
+To choose among results ("best", "most viewed"...), compare the listed titles/views at once and click your pick;
+say which you chose and why in done. "Most viewed" = the first item under RESULTS BY VIEW COUNT (code already compared every result on the page).
+Once a GOAL step is achieved (you are on the right page, you have the value), note it and move to the next step:
+never open a different item than the one you chose, and never go back over finished steps.
+done "answer"        the goal is met; put any value the goal asks for, copied exactly from the elements or a
+                     find result in the LOG. Never reply done to say a value isn't visible: use find first.
+Before done, check the LOG against every job the GOAL lists; if one has no command in the LOG yet, do it first.
+To go back to the previous page press key cmd+[ (browsers); you can also always search again.
+Being on the wrong page is never a reason to fail: open the page you need with its link. A value needed elsewhere
+(e.g. a code shown in an inbox) is noted, then you go back to the page that asks for it and type it there.
+For a goal with several steps, do the first step that the current ELEMENTS allow; you will see the new page after
+each view change, so never fail because a later page isn't visible yet. Reply fail only when find on the right page
+found nothing or the page shows an error. Items under FURTHER DOWN THE PAGE have numbers too: click N and ensure N
+work on them directly, no scrolling needed. "Not in ELEMENTS" is never a reason to fail.
+ask "action"         the next step deletes or removes something, pays or buys, sends an email or chat message to
+                     a person, or enters a password (a verification code the GOAL tells you where to find is not a password:
+                     type it), and CONFIRMED does not name it; write the exact action,
+                     e.g. ask "click Delete Old notes". Submitting a form the GOAL explicitly asks to submit is fine.
+fail "reason"        the goal is impossible from here
+Rules: write every step you can do from this view in order, and end with the click that submits or opens a
+new page; you will then get a new view. Never invent element numbers. Don't repeat steps the LOG shows done.
+When the elements already show the goal is met, reply done. Values after = are live: =ticked/=unticked for
+checkboxes, the current option for menus, the current text for fields. Click a checkbox only to change its state.
+If the LOG shows the goal's action already ran (e.g. the delete click) and the item is gone, reply done.
+If the LOG says the user took over, they may have done or changed steps themselves: trust only the current ELEMENTS,
+don't redo what is already there, and reply done if he finished the goal."""
+
+_DUMP = __import__("os").environ.get("FASTLANE_DUMP")
+CLICK_ROLES = ("AXLink", "AXButton", "AXCheckBox", "AXRadioButton", "AXTab", "AXMenuItem")
+# Public actions on the user's accounts. Allowed only when the trusted GOAL asks for that action (not negated);
+# otherwise they need the user's approval like RISKY ones.
+PUBLIC = re.compile(r"\b(like|dislike|subscribe|follow|unfollow|repost|retweet|upvote|downvote|react|join|publish|"
+                    r"post|submit|comment|reply|share|tweet|upload)\b", re.I)
+NEG = re.compile(r"\b(not|don.t|do not|never|without|no)\b[^.;,]{0,25}$", re.I)
+KEY_ASK = {"cmd+q", "cmd+delete", "cmd+backspace", "cmd+shift+delete", "cmd+shift+backspace", "cmd+option+escape",
+           "cmd+opt+escape", "cmd+alt+escape", "cmd+shift+w", "cmd+option+w", "cmd+shift+q", "ctrl+cmd+q"}
+KEY_CLOSE = {"cmd+w"}
+
+
+def _names_toggle(goal: str, label: str, state: str) -> bool:
+    """The GOAL tells us to tick/untick THIS box by a distinctive word of its label (e.g. "tick the newsletter box"
+    for "Subscribe to newsletter"). Never matched by generic words, never when negated."""
+    on = state.lower() == "on"
+    verbs = r"(tick|check|select|enable|turn on)" if on else r"(untick|uncheck|clear|disable|turn off)"
+    lw = {w for w in re.findall(r"[a-z]{5,}", label.lower())} - {"video", "people", "other", "along", "button", "toggle"}
+    for m in re.finditer(rf"\b{verbs}\s+(?:the\s+|its\s+|a\s+)?([a-z]+)", goal or "", re.I):
+        if m.group(2).lower() in lw and not NEG.search((goal or "")[:m.start()]):
+            return True
+    return False
+
+
+def _authorizes(goal: str, words) -> bool:
+    """True when the trusted GOAL itself asks for one of these action words and does not negate it
+    ("Do NOT click Like" is a no)."""
+    for w in words:
+        for m in re.finditer(rf"\b{re.escape(w)}\b", goal or "", re.I):
+            if not NEG.search((goal or "")[:m.start()]):
+                return True
+    return False
+
+
+def _public_words(label: str) -> set:
+    return {m.group(1).lower() for m in PUBLIC.finditer(label or "")}
+
+
+GLUED = re.compile(r'(?<=\S)"(?=(?:click|type|key|search|ensure|select|wait|find|note|app|open|go|password|scroll|done|fail|ask)\b)')
+PAGE_ERROR = re.compile(r"\b(error|could not|couldn.t|failed|try again|invalid|is required|not saved|nothing was added)\b", re.I)
+ACTION_GOAL = re.compile(r"\b(add|create|submit|send|post|move|delete|remove|fill|enter|book|buy|like|subscribe|tick|upload|save)\b", re.I)
+SUBMIT = re.compile(r"^(add|submit|save|create|post|send|place|confirm|book|publish|upload)\b")
+GLUED_KEY = re.compile(r"(?<=\+[\[\]])(?=(?:click|type|key|search|ensure|select|wait|find|note|app|open|go|scroll|done|fail|ask)\b)")
+PARTIAL = re.compile(r"\b(unavailable|not (visible|found|available|shown|present)|couldn.t|could not|can.t|cannot|"
+                     r"unknown|n/a)\b", re.I)
+RISKY = re.compile(r"\b(delete|remove|erase|destroy|discard|trash|empty|wipe|drop|unsubscribe|send|pay|payment|purchase|"
+                   r"buy|checkout|place order|transfer|withdraw|sign out|log out|logout|revoke|reset|cancel subscription|"
+                   r"archive all|clear all|clear board)\b|حذف|إزالة|ارسال|إرسال|دفع|شراء|تحويل", re.IGNORECASE)
+TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"}
+ADDRESS = re.compile(r"address( and search)? bar|\burl\b|smart search|search or (enter|type)|location bar", re.I)
+WEB_ADDR = re.compile(r"^(https?://)?([\w-]+(\.[\w-]+)+|localhost|\d+\.\d+\.\d+\.\d+)(:\d+)?(/\S*)?$", re.I)
+NO_PASSWORD = re.compile(r"\b(do not|don'?t|never|without)\s+(type|typing|enter|entering|fill|filling|set|setting|"
+                         r"create|creating|add|adding)\b[^.]{0,20}\bpasswords?\b|\bstop (at|before) the password", re.I)
+# The user asks the lane to write text itself; otherwise every typed / chosen value must come from the task or the page.
+WRITE_ASK = re.compile(r"\b(write|compose|draft|make up|come up with|your own words|something (nice|short|kind|"
+                       r"friendly)|a (short |brief )?(message|comment|reply|review|bio|note) (saying|about|that))\b",
+                       re.I)
+ACT_VERBS = re.compile(r"\b(type|enter|fill|click|press|select|choose|pick|open|add|submit|send|post|close|delete|remove|"
+                       r"go to|navigate|switch|accept|save|like|subscribe|tick|untick|upload|replace|move|log ?in|"
+                       r"sign ?(in|up)|create|search|skip|continue|verify|set)\b", re.I)
+NEGATED = re.compile(r"\b(do not|don.t|never|without|no need to)\b[^.;,]*", re.I)
+
+
+def _reads_only(step: str) -> bool:
+    """A step that only looks and reports ("Stop when the code field is shown and report it; do not type a code").
+    Negated clauses don't count as actions. Such a step is done by reading, never by clicking."""
+    return not ACT_VERBS.search(NEGATED.sub(" ", step or ""))
+
+
+STOP = set("""about after again also before being from have here into just like more must only once over same some
+than that their them then there these they this those very want what when where which while will with your yours
+using page step steps""".split())
+
+
+def _split_loses(goal: str, steps: list) -> bool:
+    """True if the steps drop any exact detail of the task (numbers, emails, quoted text) or more than a fifth of its
+    content words. Seen live: 'the code is in the Inbox page' and 'stop at the password' vanished in a split."""
+    joined = " ".join(steps).lower()
+    exact = re.findall(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+|\d+|\"[^\"]+\"|'[^']{3,}'", goal)
+    if any(x.lower().strip("\"'") not in joined for x in exact):
+        return True
+    words = {w for w in re.findall(r"[a-z]{4,}", goal.lower()) if w not in STOP}
+    have = set(re.findall(r"[a-z]{4,}", joined))
+    missing = {w for w in words if w not in have and w.rstrip("s") not in have and w + "s" not in have}
+    return len(missing) >= 2 and len(missing) / len(words) > 0.2
+
+
+def _same_text(a: str, b: str) -> bool:
+    """Field read-back: same letters and digits in the same order (spacing, punctuation and case may differ,
+    e.g. a phone field that adds spaces). Leftover old text, or text cut short, is never the same."""
+    k = lambda s: re.sub(r"[\W_]+", "", (s or "").casefold())
+    return k(a) == k(b)
+SKIP_ROLES = {"AXMenuBar", "AXMenuBarItem", "AXWindow", "AXWebArea", "AXGroup", "AXScrollArea"}
+
+
+@dataclass
+class Result:
+    status: str = "running"                 # done | needs_confirmation | failed | timeout | error
+    answer: str = ""
+    confirm_action: str = ""               # set when status == needs_confirmation
+    turns: int = 0
+    actions: int = 0
+    log: list[str] = field(default_factory=list)
+    clocks: list[dict[str, Any]] = field(default_factory=list)
+    total_s: float = 0.0
+    model_s: float = 0.0
+    tokens_in: int = 0
+    tokens_out: int = 0
+    final_view: str = ""
+    paused_s: float = 0.0                  # time spent waiting while the user had control (not counted in budget)
+    pauses: int = 0
+
+    def as_dict(self) -> dict[str, Any]:
+        return {k: getattr(self, k) for k in self.__dataclass_fields__}
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"\s+", " ", (s or "").strip().lower())
+
+
+def _words(s: str) -> set:
+    return set(re.findall(r"\w+", (s or "").lower()))
+
+
+def _covers(confirmed: str, label: str) -> bool:
+    """the user's confirmation covers an element when every word of its label appears in what he confirmed:
+    'delete the card Old notes' covers 'Delete Old notes' but not 'Delete Renew domain'."""
+    lw = _words(label)
+    return bool(confirmed) and bool(lw) and lw <= _words(confirmed)
+
+
+class HumanTookOver(RuntimeError):
+    pass
+
+
+def _lease_mod():
+    from bots.desktop import lease
+    return lease
+
+
+class HandedBack(RuntimeError):
+    """the user took over and has handed back: whatever the lane planned or saw before is stale."""
+
+
+class _Fenced:
+    """Every backend call goes through the Bot Screen lease, like Hermes's own computer_use tool. Checked before
+    and after each call. While a human holds control the lane PAUSES: no clicks, no keys, not even a screenshot
+    (they may be typing a password). On Hand Back it raises HandedBack so the lane drops its old plan and re-reads
+    the screen before doing anything. If control isn't handed back within pause_max_s it gives up (HumanTookOver)."""
+
+    def __init__(self, backend, lease_key=None, pause_max_s: float = 600.0, on_pause=None):
+        self._b, self._key, self.pause_max_s, self.on_pause = backend, lease_key, pause_max_s, on_pause
+        self.paused_s, self.pauses, self.mutations = 0.0, 0, 0
+        self._epoch = self._lease().epoch
+        if self._lease().holder != "agent":   # the user already has control: wait before even looking
+            self._wait_for_hand_back()
+
+    def _lease(self):
+        return _lease_mod().get(self._key)
+
+    def _wait_for_hand_back(self):
+        t0 = time.monotonic()
+        self.pauses += 1
+        if self.on_pause:
+            self.on_pause("paused")
+        while self._lease().holder != "agent":
+            if time.monotonic() - t0 > self.pause_max_s:
+                self.paused_s += time.monotonic() - t0
+                raise HumanTookOver(f"you kept control for over {int(self.pause_max_s)} s, so the lane stopped")
+            time.sleep(0.25)
+        self.paused_s += time.monotonic() - t0
+        self._epoch = self._lease().epoch
+        if self.on_pause:
+            self.on_pause("resumed")
+
+    def check(self):
+        lease = self._lease()
+        if lease.holder != "agent":
+            self._wait_for_hand_back()
+            raise HandedBack("resumed after Hand Back")
+        if lease.epoch != self._epoch:      # a whole take-over / hand-back happened between two checks
+            self._epoch = lease.epoch
+            self.pauses += 1
+            raise HandedBack("control changed hands and came back")
+
+    def __getattr__(self, name):
+        attr = getattr(self._b, name)
+        if not callable(attr) or name.startswith("_"):
+            return attr
+
+        def call(*a, **kw):
+            self.check()
+            out = attr(*a, **kw)
+            if name in ("click", "type_text", "key", "scroll", "set_value", "drag"):
+                self.mutations += 1   # it ran, even if the post-check below then pauses for a take-over
+            self.check()
+            return out
+        return call
+
+
+class Lane:
+    def __init__(self, backend, *, pid: int, window_id: int, model: str = "gpt-6-luna",
+                 max_turns: int = 12, budget_s: float = 150.0, reasoning_effort: Optional[str] = "none",
+                 lease_key: Optional[str] = None, pause_max_s: float = 600.0, verify="default"):
+        self.lease_key, self.pause_max_s = lease_key, pause_max_s
+        # independent done-check (veto only): a callable state -> probability|None, or None to switch it off
+        self.verify = (_verify.done_probability if _verify.enabled() else None) if verify == "default" else verify
+        self.b, self.pid, self.wid = backend, pid, window_id
+        self.model, self.max_turns, self.budget_s, self.effort = model, max_turns, budget_s, reasoning_effort
+        self.elements: dict = {}
+        self._last_els: dict = {}
+        self.view_hash = ""
+        self._goal = ""
+        self._closes = 0
+        self._submitted: set = set()
+        self._step = ""
+        self._deep_ids: set = set()
+        self._close_confirm_used = False   # a confirmation covers ONE extra close, never every later one
+        self._seen_actions: dict = {}
+        self._circles = 0
+        self._start_screen = ""
+        self._last_vals: dict = {}
+        self._close_dead = False
+        self._bad_fields: dict = {}        # fields whose read-back did not match what was typed
+
+    # ---------- observation ----------
+    def _raw_gws(self, args: dict, timeout: float):
+        """Raw driver read, fenced before AND after (Take Over during the read is caught at this boundary)."""
+        if isinstance(self.b, _Fenced):
+            self.b.check()
+        out = self.b._session.call_tool("get_window_state", args, timeout=timeout)
+        if isinstance(self.b, _Fenced):
+            self.b.check()
+        return [r for r in ((out.get("structuredContent") or {}).get("elements") or []) if isinstance(r, dict)]
+
+    def _values(self) -> dict:
+        """Field values (text, checkbox state, selected option) straight from the driver's element list.
+        Hermes's parser drops ``value``; without it the planner cannot tell a ticked box from an empty one.
+        Read BEFORE capture(): capture() must be the newest snapshot so element tokens stay valid for clicks."""
+        if isinstance(self.b, _Fenced):
+            self.b.check()
+        try:
+            raw = self._raw_gws(self.b._gws_args(), 15.0)
+        except (HandedBack, HumanTookOver):
+            raise
+        except Exception:
+            return {}
+        return {(r.get("element_index"), r.get("role"), r.get("label") or ""): r.get("value") for r in raw}
+
+    def find(self, text: str, limit: int = 6000, ctx: int = 6) -> str:
+        """find, retried once after a short wait: a page still loading exposes only part of its tree."""
+        r = self._find(text, limit, ctx)
+        if r.startswith("no match"):
+            time.sleep(1.0)
+            r = self._find(text, limit, ctx)
+        return r
+
+    def _find(self, text: str, limit: int = 6000, ctx: int = 6) -> str:
+        """Read-only search over a much deeper accessibility walk than the planner's view (which the driver cuts
+        at ~120 nodes in document order). Returns matches with the following items, where table values live."""
+        raw = self._raw_gws({**self.b._gws_args(), "max_elements": limit}, 30.0)
+        items = []
+        for r in raw:
+            if not isinstance(r, dict):
+                continue
+            lab, val = str(r.get("label") or "").strip(), str(r.get("value") or "").strip()
+            s = lab if (not val or val == lab) else (f"{lab}={val}" if lab else val)
+            if re.fullmatch(r"[\[\]\d•·,.\s]{1,4}", s or " "):   # footnote markers like [2], bullets
+                continue
+            if s and (not items or items[-1] != s):
+                items.append(s[:120])
+        want, hits, used = text.lower(), [], set()
+        for i, s in enumerate(items):
+            if want in s.lower() and i not in used:
+                span = " | ".join(items[i:i + ctx])
+                used.update(range(i, i + ctx))
+                if span not in hits:
+                    hits.append(span)
+            if len(hits) >= 4:
+                break
+        return ("; ".join(hits) if hits else f"no match in {len(items)} items")[:900]
+
+    def _deep(self, limit: int = 6000) -> list:
+        return self._raw_gws({**self.b._gws_args(), "max_elements": limit}, 30.0)
+
+    def _outline(self, max_lines: int = 45) -> str:
+        """On big pages the planner's ELEMENTS stop at ~120 nodes. List the clickable things further down (search
+        results, a video's Like button...) with the short text right after each (e.g. "950K · 4mo ago") so the
+        planner can pick one and `open` it without spending turns on find. Read BEFORE observe()'s capture."""
+        try:
+            raw = self._deep()
+        except (HandedBack, HumanTookOver):
+            raise
+        except Exception:
+            return ""
+        # The deep read is now the driver's current snapshot: register its tokens (same document-order numbering
+        # as observe()) so clicks on ELEMENTS numbers stay valid.
+        rb = getattr(self.b, "_b", self.b)
+        toks = {x["element_index"]: x["element_token"] for x in raw if x.get("element_token")}
+        if toks:
+            rb._snapshot_tokens = toks
+        top = [i for i in self.elements if i not in self._deep_ids]
+        shown = max(top) if top else 0
+        for i in self._deep_ids:
+            self.elements.pop(i, None)
+        self._deep_ids = set()
+        if len(raw) <= 140:
+            return ""
+        lines, seen, used = [], set(), set()
+        NOISE = re.compile(r"(go to channel|more actions|shorts - more actions|action menu|my ad center|close$|close tab|mute tab|unmute tab)", re.I)
+        META = re.compile(r"^(\d[\d.,]*\s*[KMB]?( views?)?|.+ ago|Verified|Sponsored|Live|LIVE|New|\d+:\d\d(:\d\d)?)$")
+
+        def lbl(x):
+            return " ".join(str(x.get("label") or "").split())
+
+        def is_title(x):
+            return x.get("role") == "AXLink" and len(lbl(x)) > 40
+
+        for i, r in enumerate(raw):
+            role, lab = r.get("role"), lbl(r)
+            if (r.get("element_index", 0) <= shown or role not in CLICK_ROLES or len(lab) < 3 or lab in seen
+                    or i in used or NOISE.match(lab) or lab.count(" | ") >= 2):
+                continue
+            seen.add(lab)
+            ctx = []
+            if is_title(r):
+                # a result card: collect its channel (short link) and meta (views, age...) up to the next title
+                for j in range(i + 1, min(i + 18, len(raw))):
+                    x = raw[j]
+                    if is_title(x):
+                        break
+                    s2 = lbl(x)
+                    if x.get("role") == "AXLink" and 3 <= len(s2) <= 40 and not NOISE.match(s2):
+                        if not any(c.startswith("by ") for c in ctx):
+                            ctx.append("by " + s2)
+                        used.add(j)
+                    elif x.get("role") not in CLICK_ROLES and META.match(s2) and s2 not in ctx:
+                        ctx.append(s2)
+            else:
+                for x in raw[i + 1:i + 7]:
+                    if x.get("role") in CLICK_ROLES:
+                        break
+                    s2 = lbl(x)
+                    if s2 and len(s2) <= 24 and s2 not in lab and s2 not in ctx and s2 != "•":
+                        ctx.append(s2)
+            state = ""
+            if role == "AXCheckBox":
+                state = " =ticked" if str(r.get("value")) in ("1", "true", "True") else " =unticked"
+            kind = {"AXLink": "link", "AXCheckBox": "toggle"}.get(role, role.removeprefix("AX").lower())
+            idx = r.get("element_index")
+            self.elements[idx] = SimpleNamespace(index=idx, role=role, label=lab, deep=True, meta=" · ".join(ctx[:4]))
+            self._deep_ids.add(idx)
+            lines.append(f"[{idx}] {kind} \"{lab[:90]}\"{state}" + (" · " + " · ".join(ctx[:4]) if ctx else ""))
+            if len(lines) >= max_lines:
+                break
+        addr = next((str(x.get("value") or "") for x in raw[:40] if x.get("role") == "AXTextField"
+                     and re.search(r"address|url", lbl(x), re.I)), "")
+        # rank only on a search-results page, not a watch page full of unrelated "related videos"
+        qm = re.search(r"(?:search_query|[?&]q)=([^&]+)", addr)
+        box = next((str(x.get("value") or "") for x in raw[:60] if x.get("role") in ("AXComboBox", "AXSearchField")
+                    and str(x.get("value") or "").strip()), "")
+        query = qm.group(1) if qm else box
+        qwords = [w for w in re.split(r"(?:\+|%20|\s)+", query.lower()) if len(w) > 2]
+        # rank on a search-results page only (Chrome sometimes shows just the domain in the address bar, so a
+        # filled site search box also counts); never on a watch page full of related videos
+        is_results = bool(re.search(r"results|search|[?&]q=", addr, re.I) or (box and not re.search(r"watch|/shorts/", addr)))
+        ranked = self._rank_by_views(raw, lbl, is_title, qwords=qwords) if is_results and qwords else []
+        if not lines and not ranked:
+            return ""
+        out = ""
+        if lines:
+            out += "\n\nFURTHER DOWN THE PAGE (same numbering; click N / ensure N work on these):\n" + "\n".join(lines)
+        if ranked:
+            out += "\n\nRESULTS BY VIEW COUNT (counted by code from the whole page, highest first):\n" + "\n".join(ranked)
+        return out
+
+    def _rank_by_views(self, raw, lbl, is_title, top: int = 3, qwords=()) -> list:
+        """Result cards ranked by their view count, so "most viewed" is decided by code, not by a model skimming
+        part of the page. Ads and cards without a count are skipped."""
+        VIEWS = re.compile(r"^(\d[\d.,]*)\s*([KMB])?(?: views?)?$", re.I)
+        mult = {"": 1, "K": 1e3, "M": 1e6, "B": 1e9}
+        cards = []
+        for i, r in enumerate(raw):
+            if not is_title(r):
+                continue
+            if qwords and not any(w in lbl(r).lower() for w in qwords):
+                continue          # search pages mix in unrelated popular videos; rank only real matches
+            n, sponsored = None, False
+            for x in raw[i + 1:i + 18]:
+                if is_title(x):
+                    break
+                s2 = lbl(x)
+                if s2 == "Sponsored":
+                    sponsored = True
+                m = VIEWS.match(s2)
+                if n is None and m and x.get("role") not in CLICK_ROLES and (m.group(2) or "views" in s2.lower()):
+                    n = float(m.group(1).replace(",", "")) * mult[(m.group(2) or "").upper()]
+                    shown_n = s2
+            if n and not sponsored and not any(c[2] == lbl(r) for c in cards):
+                cards.append((n, r.get("element_index"), lbl(r), shown_n))
+        cards.sort(key=lambda c: -c[0])
+        self._top_ranked = (cards[0][1], cards[0][3], len(cards)) if len(cards) >= 2 else None
+        rows = []
+        for n, idx, lab, shown_n in cards[:top]:
+            if idx not in self.elements:
+                self.elements[idx] = SimpleNamespace(index=idx, role="AXLink", label=lab, deep=True, meta=shown_n)
+                self._deep_ids.add(idx)
+            rows.append(f"[{idx}] \"{lab[:80]}\" · {shown_n}")
+        return rows if len(cards) >= 2 else []
+
+    def open_link(self, text: str, limit: int = 6000) -> tuple[bool, str]:
+        """Click the link/button/toggle whose label best matches `text` (exact > starts with > contains), searching
+        the deep tree. The deep read is then the driver's newest snapshot, so its element_index is valid."""
+        want = " ".join(text.lower().split())
+        if len(want) < 3:
+            return False, "refused: open needs at least a few words of the label"
+        raw = self._deep(limit)
+        best, rank, ties = None, 9, set()
+        for r in raw:
+            lab = " ".join(str(r.get("label") or "").lower().split())
+            if r.get("role") not in CLICK_ROLES or want not in lab:
+                continue
+            k = 0 if lab == want else 1 if lab.startswith(want) else 2
+            if k < rank:
+                best, rank, ties = r, k, {lab}
+            elif k == rank:
+                ties.add(lab)
+        if best is None:
+            return False, f"nothing clickable containing {text!r}"
+        if len(ties) > 1:
+            return False, f"ambiguous: {len(ties)} different items match {text!r}; use click N"
+        lab = str(best.get("label") or "")[:80]
+        if RISKY.search(lab) or PUBLIC.search(lab) or best.get("role") == "AXCheckBox":
+            return False, f"refused: {lab!r} needs click N / ensure N so it goes through the checks"
+        raw_b = getattr(self.b, "_b", self.b)
+        # The deep read is now the driver's newest snapshot: register its tokens so the click is accepted.
+        raw_b._snapshot_tokens = {x["element_index"]: x["element_token"] for x in raw if x.get("element_token")}
+        c = self.b.click(element=best["element_index"], delivery_mode="foreground", bring_to_front=True)
+        if not c.ok:
+            return False, f"click on {lab!r} failed: {c.message[:120]}"
+        if best.get("role") == "AXCheckBox":
+            was = "ticked" if str(best.get("value")) in ("1", "true", "True") else "unticked"
+            lab += f" (toggle was {was}, now {'unticked' if was == 'ticked' else 'ticked'})"
+        return True, lab
+
+    def _fg_click(self, element: int):
+        """Foreground click; if the driver cannot verify the window as frontmost (another Chrome window or a
+        bubble had focus), bring the exact window forward once and retry."""
+        c = self.b.click(element=element, delivery_mode="foreground", bring_to_front=True)
+        if not c.ok and "bring_to_front" in (c.message or ""):
+            # Usually an app tip bubble (e.g. Chrome "Memory Saver") is a separate untitled window that stays in
+            # front. Close only such tips (their own close button, never "Turn On"/settings), then retry once.
+            closed = self._close_tip_bubbles()
+            try:
+                self.b.bring_to_front(pid=self.pid, window_id=self.wid)
+            except Exception:
+                pass
+            time.sleep(0.4)
+            raw = self._deep()   # re-read so element tokens belong to the newest snapshot of our window
+            rb = getattr(self.b, "_b", self.b)
+            rb._snapshot_tokens = {x["element_index"]: x["element_token"] for x in raw if x.get("element_token")}
+            c = self.b.click(element=element, delivery_mode="foreground", bring_to_front=True)
+            if closed:
+                c.message = f"(closed tip bubble: {closed}) " + (c.message or "")
+        return c
+
+    def _close_tip_bubbles(self) -> str:
+        done = []
+        for w in self.b.list_windows():
+            if w.get("pid") != self.pid or w.get("window_id") == self.wid or (w.get("title") or "").strip():
+                continue
+            try:
+                els = self.b.capture(mode="som", pid=self.pid, window_id=w["window_id"]).elements
+            except Exception:
+                continue
+            btn = next((e for e in els if e.role == "AXButton" and re.fullmatch(r"close( help bubble)?|dismiss",
+                                                                               (e.label or "").strip(), re.I)), None)
+            if btn is not None and len(els) < 40:
+                self.b.click(element=btn.index)
+                done.append((els[0].label if els else "")[:40])
+        if done:
+            self.b.capture(mode="som", pid=self.pid, window_id=self.wid)   # back to our window's snapshot
+        return ", ".join(done)
+
+    def _resolve(self, idx: int):
+        """Fresh deep read; find the element the planner meant (same role+label, preferring the same index) and
+        make that snapshot current (register its tokens) so a click on it is accepted. None if gone/ambiguous."""
+        want = self.elements.get(idx)
+        raw = self._deep()
+        if want is None:
+            return None
+        norm = lambda x: " ".join(str(x or "").split())
+        same = [r for r in raw if r.get("role") == want.role and norm(r.get("label")) == norm(want.label)]
+        hit = next((r for r in same if r.get("element_index") == idx), same[0] if len(same) == 1 else None)
+        if hit is not None:
+            rb = getattr(self.b, "_b", self.b)
+            rb._snapshot_tokens = {x["element_index"]: x["element_token"] for x in raw if x.get("element_token")}
+        return hit
+
+    @staticmethod
+    def _state(r) -> Optional[bool]:
+        v = str(r.get("value")) if r is not None else ""
+        return True if v in ("1", "true", "True") else False if v in ("0", "false", "False") else None
+
+    def ensure(self, idx: int, on: bool) -> tuple[bool, str]:
+        """Set a toggle to a state: fresh read, identity + state check, already-desired = no click, unknown =
+        refuse, else click once and re-read to verify. Never retries blindly."""
+        hit = self._resolve(idx)
+        if hit is None:
+            return False, "toggle not found on a fresh read (page changed?)"
+        cur = self._state(hit)
+        if cur is None:
+            return False, "toggle state unknown; not clicking"
+        if cur == on:
+            return True, f"already {'on' if on else 'off'}; nothing clicked"
+        c = self._fg_click(hit["element_index"])
+        if not c.ok:
+            return False, f"click failed: {c.message[:100]}"
+        for _ in range(8):
+            time.sleep(0.25)
+            h2 = self._resolve(idx)
+            if h2 is not None and self._state(h2) == on:
+                return True, f"was {'on' if cur else 'off'}, now {'on' if on else 'off'} (verified)"
+        return False, "clicked once but the new state could not be verified; not retrying"
+
+    def switch_app(self, name: str) -> tuple[bool, str]:
+        """Move the lane to the front window of another app (opening the app if it has no window)."""
+        want = " ".join(name.lower().split())
+        if len(want) < 3 or want not in (self._goal or "").lower():
+            return False, f"refused: the GOAL does not name app {name!r}"
+
+        def pick():
+            ws = [w for w in self.b.list_windows() if not w.get("off_screen") and w.get("title") is not None]
+            exact = [w for w in ws if str(w.get("app_name", "")).lower() == want]
+            part = [w for w in ws if want in str(w.get("app_name", "")).lower()]
+            apps = {str(w.get("app_name")) for w in part}
+            cand = exact or (part if len(apps) == 1 else [])
+            return sorted(cand, key=lambda w: w.get("z_index", 99))[0] if cand else None
+
+        w = pick()
+        if w is None:
+            if isinstance(self.b, _Fenced):
+                self.b.check()          # never launch an app while the user holds control
+            subprocess.run(["open", "-a", name], capture_output=True, timeout=10)
+            for _ in range(30):
+                time.sleep(0.2)
+                if (w := pick()) is not None:
+                    break
+            if isinstance(self.b, _Fenced):
+                self.b.check()
+        if w is None:
+            return False, f"no single window for app {name!r}"
+        self.pid, self.wid = w["pid"], w["window_id"]
+        self.b.capture(mode="som", pid=self.pid, window_id=self.wid)
+        self.b.bring_to_front(pid=self.pid, window_id=self.wid)
+        return True, f"{w.get('app_name')} — {w.get('title') or '(untitled)'}"
+
+    def observe(self) -> str:
+        if getattr(self.b, "_active_pid", None) != self.pid:
+            self.b.capture(mode="som", pid=self.pid, window_id=self.wid)
+        vals = self._last_vals = self._values()
+        c = self.b.capture(mode="som", pid=self.pid, window_id=self.wid)
+        els = [e for e in c.elements if e.role not in SKIP_ROLES and (e.label or e.role in TEXT_ROLES)]
+        deep = {i: self.elements[i] for i in self._deep_ids if i in self.elements}
+        self.elements = {e.index: e for e in c.elements}
+        for i, e in deep.items():          # keep FURTHER DOWN items addressable between turns (re-resolved on click)
+            self.elements.setdefault(i, e)
+        lines = []
+        for e in els:
+            role = e.role.removeprefix("AX")
+            val = vals.get((e.index, e.role, e.label or ""))
+            if e.role == "AXCheckBox" and val is not None:
+                v = " =ticked" if str(val) in ("1", "true", "True") else " =unticked"
+            else:
+                v = f" ={str(val)[:80]}" if val not in (None, "") else ""
+            lines.append(f"[{e.index}] {role} \"{(e.label or '')[:90]}\"{v}")
+        title = self._window_title()
+        if title:                          # which page this is (seen live: inbox and sign-up pages mixed up)
+            lines.insert(0, f"WINDOW: \"{title[:120]}\"")
+        view = "\n".join(lines)
+        self.view_hash = hashlib.sha1(view.encode()).hexdigest()
+        return view
+
+    def _invented(self, el: int, value: str, res: "Result") -> str:
+        """Why a value to type or choose is made up, or "" if it comes from the task. Every word of it must be in the
+        user's goal, the current step, or something noted / found on the page this run. Seen live: a step-1 planner
+        ran on into the birthday screen and chose January 1 2000; the task said August 12 1970."""
+        goal = getattr(self, "_goal", "") or ""
+        if not goal.strip():
+            return ""
+        e = self.elements.get(el)
+        if e is not None and (e.role == "AXSecureTextField" or ADDRESS.search(e.label or "")):
+            return ""                                   # passwords are never typed; addresses go through go
+        is_menu = e is not None and e.role in ("AXPopUpButton", "AXComboBox", "AXMenuButton")
+        if not is_menu and WRITE_ASK.search(goal):
+            return ""                                   # the user asked for text the lane writes itself
+        src = " ".join([goal, self._cur_goal or "", self._step or ""] +
+                       [l for l in res.log if l.startswith(("note ", "find "))]).lower()
+        missing = [w for w in re.findall(r"[a-z0-9]+", value.lower())
+                   if not re.search(rf"(?<![a-z0-9]){re.escape(w)}(?![a-z0-9])", src)]
+        if not missing:
+            return ""
+        return (f"{value!r} is not in the task ({', '.join(missing[:3])} not found). Never make up a value: use the "
+                "exact one the task gives, or note it from the page first. If the task gives none for this field, "
+                "this step is done: reply done.")
+
+    def _window_title(self) -> str:
+        try:
+            for w in (self.b.list_windows() if hasattr(self.b, "list_windows") else []):
+                if w.get("window_id") == self.wid:
+                    return str(w.get("title") or "").strip()
+        except Exception:
+            pass
+        return ""
+
+    def settle(self, before: str, max_s: float = 2.0) -> tuple[str, bool]:
+        """Poll until the view stops changing. Returns (view, changed)."""
+        t0 = time.monotonic()
+        view, last = self.observe(), None
+        while time.monotonic() - t0 < max_s:
+            if self.view_hash != before and self.view_hash == last:
+                break
+            if self.view_hash == before and time.monotonic() - t0 > 0.35:
+                break
+            last = self.view_hash
+            time.sleep(0.08)
+            view = self.observe()
+        return view, self.view_hash != before
+
+    # ---------- verified actions ----------
+    def _front(self) -> bool:
+        """Bring the lane's exact window to the front and confirm it is the app's front window, so a keystroke sent
+        to the app lands in THIS window (seen live: cmd+w went to another Chrome window, nine times)."""
+        try:
+            self.b.bring_to_front(pid=self.pid, window_id=self.wid)
+        except Exception:
+            pass
+        for _ in range(6):
+            time.sleep(0.12)
+            try:
+                mine = [w for w in self.b.list_windows() if w.get("pid") == self.pid and not w.get("off_screen")
+                        and (w.get("title") or "").strip()]
+            except Exception:
+                return True                     # cannot tell: the effect check after the action still applies
+            if not mine or max(mine, key=lambda w: w.get("z_index", -1)).get("window_id") == self.wid:   # higher = front
+                return True
+        return False
+
+    def _tab_sig(self):
+        """What a successful cmd+w must change: this window's existence/title or its tab strip."""
+        try:
+            mine = [w for w in self.b.list_windows() if w.get("pid") == self.pid]
+        except Exception:
+            return None
+        cur = next((w for w in mine if w.get("window_id") == self.wid), None)
+        tabs = None
+        if cur is not None:
+            try:
+                c = self.b.capture(mode="som", pid=self.pid, window_id=self.wid)
+                tabs = tuple(e.label or "" for e in c.elements if e.role in ("AXTab", "AXRadioButton"))
+            except Exception:
+                tabs = None
+        return (len(mine), cur is not None, (cur or {}).get("title"), tabs)
+
+    def close_tab(self) -> tuple[bool, str]:
+        """cmd+w on THIS window only, then prove a tab closed. If nothing changed, closing stops for the rest of the
+        task (pressing again would hit whatever is in front)."""
+        if not self._front():
+            self._close_dead = True
+            return False, "could not bring this window to the front; cmd+w not pressed (it would close another tab)"
+        before = self._tab_sig()
+        r = self.b.key("cmd+w", delivery_mode="foreground")
+        if not r.ok:
+            return False, r.message
+        for _ in range(8):
+            time.sleep(0.25)
+            after = self._tab_sig()
+            if before is None or after is None or after != before:
+                break
+        if before is not None and after is not None and after == before:
+            self._close_dead = True
+            return False, "cmd+w closed nothing (same window, same tabs); closing is stopped for this task"
+        return True, "tab closed (verified)"
+
+    def go(self, url: str) -> tuple[bool, str]:
+        """Open a web address in this browser tab through the address bar (cmd+l, type, return in the foreground)
+        and check the page really moved there. Seen live: typing into Safari's 'smart search field' by element
+        never reached the page, and the planner retyped it for a minute."""
+        u = (url or "").strip().strip('"').strip()
+        if not WEB_ADDR.match(u):
+            return False, f"not a web address: {u[:60]!r}"
+        full = u if re.match(r"https?://", u, re.I) else ("http://" if re.match(r"(localhost|\d+\.)", u) else "https://") + u
+        host = re.sub(r"^https?://(www\.)?", "", full, flags=re.I).split("/")[0].split(":")[0].lower()
+        if not self._front():
+            return False, "could not bring this window to the front"
+        title0 = next((w.get("title") for w in self.b.list_windows() if w.get("window_id") == self.wid), None)
+        self.b.key("cmd+l", delivery_mode="foreground")
+        time.sleep(0.15)
+        r = self.b.type_text(text=full, delivery_mode="foreground")
+        if not (r.ok or "Inserted" in (r.message or "")):
+            self.b.key("escape", delivery_mode="foreground")
+            return False, f"typing the address failed: {(r.message or '')[:100]}"
+        time.sleep(0.1)
+        self.b.key("return", delivery_mode="foreground")
+        for _ in range(20):
+            time.sleep(0.4)
+            self.observe()
+            addr = next((str(v) for (i, role, lab), v in (self._last_vals or {}).items()
+                         if role in ("AXTextField", "AXComboBox") and ADDRESS.search(lab or "") and v), "")
+            title = next((w.get("title") for w in self.b.list_windows() if w.get("window_id") == self.wid), None)
+            if host in addr.lower() or (title and title != title0 and len(self.elements) > 8):
+                return True, f"now at {addr or title}"[:120]
+        return False, f"the page did not move to {host} (address bar shows {addr[:60]!r})"
+
+    def _field_text(self, el: int) -> Optional[str]:
+        """Read a text field back from a fresh driver read. Rich-text editors (X, Slack...) have no value; their text
+        is in the static-text items right after the field. None = unreadable."""
+        want = self.elements.get(el)
+        try:
+            raw = self._raw_gws(self.b._gws_args(), 15.0)
+        except (HandedBack, HumanTookOver):
+            raise
+        except Exception:
+            return None
+        finally:
+            try:
+                self.b.capture(mode="som", pid=self.pid, window_id=self.wid)   # newest snapshot keeps tokens valid
+            except (HandedBack, HumanTookOver):
+                raise
+            except Exception:
+                pass
+        if want is None:
+            return None
+        i = next((k for k, r in enumerate(raw) if r.get("element_index") == el and r.get("role") == want.role), None)
+        if i is None:
+            return None
+        v = raw[i].get("value")
+        if v is not None:
+            return str(v)
+        if raw[i].get("role") != "AXTextArea":
+            return ""                   # a plain input with no value is empty (the next item is another label)
+        parts = []
+        for r in raw[i + 1:i + 60]:
+            if r.get("role") not in ("AXStaticText", "AXLink", "AXGroup"):
+                break
+            if r.get("role") != "AXGroup":
+                parts.append(str(r.get("label") or r.get("value") or ""))
+        return " ".join(p for p in parts if p)
+
+    def type_into(self, el: int, text: str) -> tuple[bool, str]:
+        """Replace a field's text, then read it back.
+        Empty field: click + type in the background (fast). Field with text: select-all is a MENU shortcut, which
+        macOS only routes to the active app, so a background cmd+a does nothing and new text lands in front of the
+        old (seen live on X: the old draft stayed). So clear it in the foreground, check it is empty, then type.
+        A short or mixed read-back is reported FAILED, never ok."""
+        secure = getattr(self.elements.get(el), "role", "") == "AXSecureTextField"
+        before = None if secure else self._field_text(el)
+        if before:                                   # existing text: foreground clear, verified
+            cleared = False
+            for how in (("cmd+a", "delete"), ("cmd+up", "cmd+shift+down", "delete")):
+                c = self._fg_click(el)
+                if not c.ok:
+                    return False, c.message
+                time.sleep(0.3)                      # let the window become active before a menu shortcut
+                for k in how:
+                    self.b.key(k, delivery_mode="foreground")
+                    time.sleep(0.12)
+                left = self._field_text(el)
+                if left is not None and not re.sub(r"\s+", "", left):
+                    cleared = True
+                    break
+            if not cleared:
+                return False, f"could not clear the field; it still shows {(left or '')[:80]!r}"
+            r = self.b.type_text(text=text, delivery_mode="foreground")
+        else:
+            self.b.click(element=el)
+            if before is None:                       # unreadable field: best-effort select-all as before
+                self.b.key("cmd+a")
+            r = self.b.type_text(text)
+        ok, msg = r.ok or "Inserted" in (r.message or ""), r.message
+        m = re.search(r"delivered (\d+) of (\d+)", msg or "")
+        if m and int(m.group(1)) < len(text):          # the driver lost keystrokes: send only the missing tail
+            r = self.b.type_text(text=text[int(m.group(1)):], delivery_mode="foreground")
+            ok, msg = r.ok or "Inserted" in (r.message or ""), r.message
+        if secure:
+            return ok, msg
+        time.sleep(0.25)
+        got = self._field_text(el)
+        if got is None:
+            return ok, "typed (field could not be read back)"
+        if _same_text(got, text):
+            return True, "typed; read back the same"
+        return False, f"the field shows {got[:90]!r} ({len(got)} chars), not the {len(text)}-char text asked for"
+
+    def strong_password(self, el: int) -> tuple[bool, str]:
+        """Accept the browser's suggested strong password (Safari / Apple Passwords) for a new-password field.
+        The suggestion is a pop-up outside the page, invisible to the accessibility read; on focus it lists
+        "Use Strong Password" first, so: focus in the foreground, down, return, then check the field is filled.
+        The password itself is never read, typed or logged by the lane."""
+        e = self.elements.get(el)
+        if e is None or e.role != "AXSecureTextField":
+            return False, "not a password field"
+        def filled():
+            v = next((v for (i, role, lab), v in (self._values() or {}).items()
+                      if i == el and role == "AXSecureTextField"), None)
+            self.b.capture(mode="som", pid=self.pid, window_id=self.wid)
+            return bool(v)
+        if filled():
+            return True, "already filled"
+        for attempt in range(2):
+            c = self._fg_click(el)
+            if not c.ok:
+                return False, c.message
+            time.sleep(0.6 + 0.4 * attempt)          # the suggestion pop-up takes a moment to appear
+            self.b.key("down", delivery_mode="foreground")
+            time.sleep(0.15)
+            self.b.key("return", delivery_mode="foreground")
+            time.sleep(0.5)
+            if filled():
+                return True, "filled with the browser's strong password (saved by the browser; not read)"
+            self.b.key("escape", delivery_mode="foreground")
+        return False, "no browser password suggestion appeared; hand this field to the user"
+
+    # ---------- gate ----------
+    def gate(self, cmd: str, args: list[str], confirmed: str) -> Optional[str]:
+        """None = allowed; else the exact action that needs the user's OK."""
+        if cmd in ("click", "ensure", "search") and args and args[0].isdigit():
+            e = self.elements.get(int(args[0]))
+            label = e.label if e else ""
+            pw = _public_words(label)
+            if pw and not _authorizes(self._goal, pw) and not _covers(confirmed, label) \
+                    and not (cmd == "ensure" and _names_toggle(self._goal, label, args[1] if len(args) > 1 else "")):
+                verb = f"turn {args[1]}" if cmd == "ensure" and len(args) > 1 else "click"
+                return f"{verb} {label}".strip()
+        if cmd == "key" and args:
+            k = args[0].lower().replace("command", "cmd").replace(" ", "")
+            if k in KEY_ASK and not _covers(confirmed, k):
+                return f"press {k}"
+            if k in KEY_CLOSE:
+                # Each close is counted. The GOAL allows as many closes as it says "close"; the user's OK allows ONE
+                # more, never every later press (seen live: one OK became nine cmd+w presses).
+                allowed = len(re.findall(r"\bclose\b", self._goal or "", re.I)) if _authorizes(self._goal, ["close"]) else 0
+                if self._closes >= allowed:
+                    if _covers(confirmed, k) and not self._close_confirm_used:
+                        self._close_confirm_used = True
+                    else:
+                        return f"press {k} (closes the current tab)" + (" again" if self._closes else "")
+        if cmd == "click" and args and args[0].isdigit():
+            e = self.elements.get(int(args[0]))
+            if e is not None and re.fullmatch(r"close( tab)?", (e.label or "").strip(), re.I) and not _covers(confirmed, "close"):
+                return "click Close (closes a tab)"
+        if cmd == "click" and args:
+            e = self.elements.get(int(args[0]))
+            label = e.label if e else ""
+            if RISKY.search(label or ""):
+                action = f"click {label}".strip()
+                return None if _covers(confirmed, label) else action
+        if cmd == "type" and len(args) >= 2:
+            e = self.elements.get(int(args[0]))
+            if e is not None and e.role == "AXSecureTextField":
+                return "enter a password or code (hand this step to the user)"
+        if cmd == "password" and not (_authorizes(self._goal, ["password"]) or _covers(confirmed, "password")
+                                      or re.search(r"\bsign ?up|create (an |your |a new )?account|register\b",
+                                                   NEGATED.sub(" ", self._goal or ""), re.I)):
+            return "fill the password with the browser's strong password"
+        if cmd == "key" and args and args[0].lower() in ("return", "enter"):
+            pass  # submits whatever is focused; the click that focused it already passed the gate
+        return None
+
+    def select(self, el: int, option: str) -> tuple[bool, str]:
+        """Pick an option in a pop-up menu. WebKit <select> menus ignore AX value setting and background input,
+        so: open it in the foreground, read the item order, go to the top, arrow down to the item, return."""
+        items = []
+        for attempt in range(2):   # the menu sometimes opens slowly or not at all on the first click
+            r = self.b.click(element=el, delivery_mode="foreground", bring_to_front=True)
+            if not r.ok:
+                return False, r.message
+            for _ in range(20):
+                time.sleep(0.08)
+                c = self.b.capture(mode="som", pid=self.pid, window_id=self.wid)
+                items = [e.label for e in c.elements if e.role == "AXMenuItem"]
+                if items:
+                    break
+            if items:
+                break
+            self.b.key("escape", delivery_mode="foreground")
+            time.sleep(0.2)
+        if not items:
+            # Menu items never became readable. macOS menus and focused <select>s both jump to an item when its
+            # name is typed, so type it and press return; the next read shows the real value for the planner.
+            self.b.click(element=el, delivery_mode="foreground", bring_to_front=True)
+            time.sleep(0.25)
+            self.b.type_text(text=option, delivery_mode="foreground")
+            r = self.b.key("return", delivery_mode="foreground")
+            return r.ok, f"menu items unreadable; typed {option!r} + return (check the value on the next read)"
+        want = _norm(option)
+        idx = next((i for i, l in enumerate(items) if _norm(l) == want), None)
+        if idx is None:
+            idx = next((i for i, l in enumerate(items) if want in _norm(l)), None)
+        if idx is None:
+            self.b.key("escape", delivery_mode="foreground")
+            return False, f"option {option!r} not in menu {items}"
+        # Type the item's name into the open menu (macOS jumps to it), then return. Arrow-counting was off by one
+        # on real sites: a disabled placeholder ("Month") is listed but skipped by the arrow keys.
+        target = items[idx]
+        got = None
+        # 1) type the item's name into the open menu with real key presses (macOS menus jump to it), return;
+        # 2) the same once more after re-opening; 3) arrows from the top. Every way is read back.
+        # (type_text events never reach a native menu, and a closed <select> ignores typing: both measured.)
+        for attempt in range(3):
+            if attempt == 1:                  # re-open the menu for the second way
+                self.b.click(element=el, delivery_mode="foreground", bring_to_front=True)
+                time.sleep(0.35)
+            if attempt < 2:
+                # real key presses, one per character: type_text events never reach a native menu or a <select>
+                for ch in target.lower():
+                    if ch.isalnum():
+                        self.b.key(ch, delivery_mode="foreground")
+                    elif ch == " ":
+                        self.b.key("space", delivery_mode="foreground")
+            else:
+                self.b.key("escape", delivery_mode="foreground")
+                time.sleep(0.15)
+                self.b.click(element=el, delivery_mode="foreground", bring_to_front=True)
+                time.sleep(0.35)
+                # last resort: arrows from the TOP, counting only real items (a disabled placeholder such as
+                # "Month" is listed by the menu but skipped by the arrow keys)
+                for _ in range(len(items)):          # to the top (Home is not honoured by every menu)
+                    self.b.key("up", delivery_mode="foreground")
+                real = [i for i, l in enumerate(items) if _norm(l) != _norm(self.elements[el].label or "")]
+                for _ in range(max(0, real.index(idx) if idx in real else idx)):
+                    self.b.key("down", delivery_mode="foreground")
+            time.sleep(0.15)
+            r = self.b.key("return", delivery_mode="foreground")
+            for _ in range(3):              # the page updates the menu's value a moment after return
+                time.sleep(0.3)
+                got = self._popup_value(el)
+                if got is None or _norm(got) == _norm(target):
+                    break
+            if os.environ.get("FASTLANE_DEBUG"):
+                print(f"[select] way {attempt + 1}: read back {got!r} want {target!r}", file=sys.stderr, flush=True)
+            if got is None or _norm(got) == _norm(target):
+                break
+        if got is not None and _norm(got) != _norm(target):
+            return False, f"menu now shows {got!r}, not {target!r} (tried 3 ways)"
+        if got is None:
+            return r.ok, f"chose {target!r}; the menu's value could not be read back"
+        return r.ok, f"selected {target!r} (read back: {got!r})"
+
+    def _popup_value(self, el: int):
+        """Current value of a pop-up button, read fresh; None if unreadable."""
+        lab = getattr(self.elements.get(el), "label", None)
+        try:
+            vals = self._values() or {}
+            self.b.capture(mode="som", pid=self.pid, window_id=self.wid)   # newest snapshot keeps click tokens valid
+        except (HandedBack, HumanTookOver):
+            raise
+        except Exception:
+            return None
+        hits = [v for (i, role, l), v in vals.items() if "PopUpButton" in str(role) and l == lab and v is not None]
+        return str(hits[0]) if len(hits) == 1 else None
+
+    # ---------- execution ----------
+    def run_line(self, line: str, res: Result, confirmed: str) -> str:
+        """Returns 'ok' | 'changed' | 'stop' | 'skip'."""
+        line = line.strip().strip("`").strip()
+        if not line:
+            return "skip"
+        try:
+            parts = shlex.split(line)
+        except ValueError:
+            parts = line.split()
+        cmd, args = parts[0].lower(), parts[1:]
+        t0 = time.monotonic()
+        need_click = getattr(self, "_require_click", False) and not any(
+            l.startswith(("click ", "open ", "ensure ")) and "-> ok" in l for l in res.log)
+        if (cmd == "done" and getattr(self, "_require_click", False)
+                and re.search(r"most[- ]viewed|most views", self._step or "", re.I)
+                and not any("most viewed = verified" in l for l in res.log) and getattr(self, "_req_push", 0) < 3):
+            self._req_push = getattr(self, "_req_push", 0) + 1
+            top = getattr(self, "_top_ranked", None)
+            res.log.append(f"{line}  -> not accepted: the most-viewed item has not been opened yet"
+                           + (f"; click {top[0]} ({top[1]} views)" if top else "; search, then click the item code ranks first"))
+            return "changed"
+        if cmd == "done" and need_click and getattr(self, "_req_push", 0) < 3:
+            self._req_push = getattr(self, "_req_push", 0) + 1
+            res.log.append(f"{line}  -> not accepted: this step needs a click (open/press/add) and none has run yet. "
+                           "Do it now.")
+            self.effort = "low"     # the fastest setting skipped the work; think a little for the rest of this step
+            return "changed"
+        if cmd == "done" and getattr(self, "_require_action", False) and res.actions == 0 and getattr(self, "_req_push", 0) < 2:
+            self._req_push = getattr(self, "_req_push", 0) + 1
+            res.log.append(f"{line}  -> not accepted: no command has run in this step yet, so it is not done. "
+                           "Do it now (type into the fields, click the button).")
+            return "changed"
+        if cmd == "done" and self._bad_fields:
+            # A field read back different from what was typed (old text left over, keystrokes lost). Seen live:
+            # "done" while an X composer still held the previous draft. Never report that as success.
+            el, why = next(iter(self._bad_fields.items()))
+            self._bad_pushes = getattr(self, "_bad_pushes", 0) + 1
+            if self._bad_pushes <= 2:
+                res.log.append(f"{line}  -> not accepted: field {el} does not hold the text yet ({why[:120]}). "
+                               f"Type it into field {el} again.")
+                return "changed"
+            res.status, res.answer = "partial", f"NOT VERIFIED: {why[:200]}"
+            res.log.append(f"{line}  -> a field still does not match; reported as partial")
+            return "stop"
+        if cmd == "fail" and getattr(self, "_note_pushes", 0) < 1:
+            # A value it noted (a code, a number) and never typed anywhere: the job is to carry it to the page that
+            # asks for it. Seen live: a code read from an inbox, then "fail: the code was entered" with no typing.
+            noted = [v for l in res.log for m in [re.match(r'note "(.+?)"', l)] if m
+                     for v in re.findall(r"\b[A-Za-z0-9-]{4,}\b", m.group(1)) if re.search(r"\d", v)]
+            typed = " ".join(l for l in res.log if l.startswith("type ") and "-> ok" in l)
+            todo = [v for v in noted if v not in typed]
+            if todo:
+                self._note_pushes = getattr(self, "_note_pushes", 0) + 1
+                res.log.append(f"{line}  -> not accepted: you noted {todo[-1]} but have not typed it anywhere yet. "
+                               "Open the page that asks for it with its link, type it there and continue.")
+                return "changed"
+        if cmd == "fail" and getattr(self, "_fails", 0) < 2:
+            # Planners give up too early (half-loaded view, or a step they could still take). The first two fails
+            # are pushed back with a fresh read and a nudge; the third is accepted.
+            self._fails = getattr(self, "_fails", 0) + 1
+            self._fail_retried = True
+            res.log.append(f"{line}  -> not accepted yet: re-read the window and do the next step another way "
+                           "(open the page you need with its link, note a value and go back to use it, search, "
+                           "click a numbered item from FURTHER DOWN, wait, cmd+[ back)")
+            time.sleep(1.5 if re.search(r"load|not (yet )?visible|no (search )?results|empty", line, re.I) else 0.5)
+            return "changed"
+        if (cmd == "done" and res.actions == 0 and getattr(self.b, "mutations", 0) == 0
+                and not getattr(self, "_done_rechecked", False)
+                and not (self._step and _reads_only(self._step))):     # a look-and-report step does nothing by design
+            # "done" before touching anything is only right if the goal was already met. A stale or half-loaded
+            # view can also look that way (seen once in 25 plugin runs), so confirm against a fresh read first.
+            self._done_rechecked = True
+            res.log.append(f"{line}  -> nothing was done yet; re-reading the window once to confirm")
+            time.sleep(0.5)
+            return "changed"
+        if (cmd == "done" and self.verify is not None
+                and (res.actions > 0 or ACTION_GOAL.search(NEGATED.sub(" ", getattr(self, "_cur_goal", "") or "")))
+                and not (self._step and _reads_only(self._step))
+                and (getattr(self, "_require_action", True) or not getattr(self, "_step", ""))):
+            # Independent check of the screen after the work (veto only, fail-open). Catches "clicked Add but the
+            # item never appeared / the page shows an error" and "claims done without doing anything", which the
+            # click-happened rules above cannot see.
+            if getattr(self, "_actions_at_state", -1) == res.actions and getattr(self, "_planner_state", ""):
+                state = self._planner_state     # nothing ran since the planner's read: judge that same screen
+            else:
+                time.sleep(0.4)                 # actions ran in this reply: let the page update land, read again
+                view = self._look(res)
+                log = "\n".join(res.log[-14:]) or "(nothing yet)"
+                state = f"GOAL: {self._cur_goal}\nCONFIRMED: {self._cur_confirmed or '(none)'}\nLOG:\n{log}\n\nELEMENTS:\n{view}"
+            pr = self.verify(state)
+            if pr is not None and pr < _verify.VETO_BELOW:
+                if getattr(self, "_vetoes", 0) < 2:
+                    self._vetoes = getattr(self, "_vetoes", 0) + 1
+                    self._submitted.clear()     # the screen says it did not work: pressing submit again is allowed
+                    self.effort = "low"         # the fastest setting is stuck on a wrong belief; think a little
+                    why = ("nothing has been typed or clicked yet, so it cannot be done. Do the task now with commands "
+                           "(type into the fields, click the button)." if res.actions == 0 else
+                           "did the last action work? Read the page (error messages, the list), fix it, then reply done.")
+                    res.log.append(f"{line}  -> not accepted: an independent check of the screen says the task is "
+                                   f"not done ({pr:.2f}); {why}")
+                    return "changed"
+                # still not shown after two pushes: never report success the screen does not show
+                text = " ".join(args).strip().strip('"')
+                res.status, res.answer = "partial", (f"NOT VERIFIED: the screen does not show this done (independent "
+                                                     f"check {pr:.2f}). The planner said: {text}")
+                res.log.append(f"{line}  -> not verified on screen; reported as partial")
+                return "stop"
+        if cmd in ("done", "fail", "ask"):
+            text = " ".join(args)
+            if cmd == "ask":
+                q = re.match(r'\s*ask\s+"([^"]+)"', line)
+                if q:      # only the quoted action counts; trailing chatter ("and wait for...") is not part of it
+                    text = q.group(1)
+            if cmd == "done" and PARTIAL.search(text):
+                # A "done" that admits a missing piece is a partial result, never a success.
+                res.status, res.answer = "partial", text
+            elif cmd == "done":
+                res.status, res.answer = "done", text
+            elif cmd == "fail":
+                res.status, res.answer = "failed", text
+            else:
+                if confirmed and (_norm(confirmed) == _norm(text) or _words(text) <= _words(confirmed)):
+                    res.log.append(f"{line}  -> already confirmed, continue")
+                    return "skip"
+                res.status, res.confirm_action = "needs_confirmation", text
+            res.log.append(line)
+            return "stop"
+        if cmd in ("click", "type", "select", "ensure", "search", "password") and (not args or not args[0].isdigit() or int(args[0]) not in self.elements):
+            res.log.append(f"{line}  -> rejected: no such element")
+            return "skip"
+        if cmd == "click" and self.elements[int(args[0])].role == "AXCheckBox" and _public_words(self.elements[int(args[0])].label):
+            res.log.append(f"{line}  -> not run: {self.elements[int(args[0])].label[:40]!r} is a toggle, use ensure {args[0]} on|off")
+            return "skip"
+        if cmd == "ensure" and (len(args) < 2 or args[1].lower() not in ("on", "off")):
+            res.log.append(f"{line}  -> rejected: write ensure N on or ensure N off")
+            return "skip"
+        if cmd == "click" and self.elements[int(args[0])].role == "AXPopUpButton":
+            res.log.append(f"{line}  -> not run: this is a menu, use select {args[0]} \"option\"")
+            return "skip"
+        if cmd == "click" and self.elements[int(args[0])].role == "AXMenuItem":
+            self.b.key("escape", delivery_mode="foreground")
+            res.log.append(f"{line}  -> not run: menu items can't be clicked in the background; closed the menu, use select")
+            return "changed"
+        if cmd == "click" and args and args[0].isdigit():
+            el0 = self.elements.get(int(args[0]))
+            lab0 = re.sub(r"\s+", " ", getattr(el0, "label", "") or "").strip().lower()
+            page_err = any(PAGE_ERROR.search(getattr(e, "label", "") or "") for e in self.elements.values())
+            if (el0 is not None and SUBMIT.match(lab0) and lab0 in self._submitted and not page_err
+                    and not re.search(r"\b(again|twice|two|both|each|every|all)\b", self._goal or "", re.I)):
+                # a second press of the same submit button in one step would create a duplicate entry
+                res.log.append(f"{line}  -> not run: '{el0.label}' was already pressed in this step; the page shows "
+                               "the result. Check it and reply done.")
+                return "changed"
+        blocked = self.gate(cmd, args, confirmed)
+        if blocked:
+            res.status, res.confirm_action = "needs_confirmation", blocked
+            res.log.append(f"{line}  -> held for confirmation")
+            return "stop"
+        before = self.view_hash
+        self._last_els = dict(self.elements)
+        ok, msg = True, ""
+        if (cmd == "click" and re.search(r"most[- ]viewed|most views|highest view", self._goal or "", re.I)
+                and re.search(r"\b\d[\d.,]*\s*[KMB]\b", getattr(self.elements[int(args[0])], "meta", "") or "")):
+            # "most viewed" is decided by code. If the ranking isn't ready (results still loading), re-read the
+            # page here a few times; a card that isn't the code's #1 is never clicked.
+            # Rank only a settled page: two reads in a row must agree on the number of results. Seen live: a
+            # half-loaded page held 2 cards, and a 77K video was "verified" as most viewed over a 2M one.
+            prev = (getattr(self, "_top_ranked", None) or (None, None, None))[2]
+            for _ in range(5):
+                time.sleep(0.6)
+                self._outline()
+                cur = (getattr(self, "_top_ranked", None) or (None, None, None))[2]
+                if cur is not None and cur == prev:
+                    break
+                prev = cur
+            top = getattr(self, "_top_ranked", None)
+            want = self.elements.get(int(args[0]))
+            if top is None or (top[0] != int(args[0]) and not (want and self.elements.get(top[0])
+                                                                and self.elements[top[0]].label == want.label)):
+                res.log.append(f"{line}  -> not run: " + (f"[{top[0]}] has more views ({top[1]}); click {top[0]}"
+                               if top else "cannot rank the results by views yet; wait, then try again"))
+                return "changed"
+        if cmd == "click" and int(args[0]) in self._deep_ids:
+            hit = self._resolve(int(args[0]))
+            if hit is None:
+                ok, msg = False, "that item is gone or ambiguous on a fresh read"
+            else:
+                r = self._fg_click(hit["element_index"])
+                ok, msg = r.ok, r.message
+        elif cmd == "click":
+            r = self.b.click(element=int(args[0]))
+            ok, msg = r.ok, r.message
+        elif cmd == "ensure":
+            ok, msg = self.ensure(int(args[0]), args[1].lower() == "on")
+            res.log.append(f"{line} [{self.elements[int(args[0])].label[:50]}]  -> {'ok: ' if ok else 'FAILED: '}{msg}")
+            res.actions += 1
+            return "changed"
+        elif cmd == "search" and len(args) >= 2:
+            el = int(args[0])
+            self.b.click(element=el)
+            self.b.key("cmd+a")
+            r = self.b.type_text(args[1])
+            r2 = self.b.key("return")
+            ok, msg = (r.ok or "Inserted" in (r.message or "")) and r2.ok, r.message
+        elif cmd in ("type", "select") and len(args) >= 2 and (why := self._invented(int(args[0]), args[1], res)):
+            res.log.append(f"{line}  -> not run: {why}")
+            return "changed"
+        elif cmd == "type" and len(args) >= 2:
+            # AX value setting is accepted but never reaches the DOM in WebKit, so focus + keystrokes:
+            el = int(args[0])
+            if ADDRESS.search(self.elements[el].label or "") and WEB_ADDR.match(args[1].strip()):
+                ok, msg = self.go(args[1])         # an address bar is only ever typed into to go there
+            else:
+                ok, msg = self.type_into(el, args[1])
+                if ok:
+                    self._bad_fields.pop(el, None)
+                else:
+                    self._bad_fields[el] = msg or "typing failed"
+        elif cmd == "select" and len(args) >= 2:
+            ok, msg = self.select(int(args[0]), args[1])
+        elif cmd == "key" and args:
+            from tools.computer_use.tool import _reject_unsafe
+            if _reject_unsafe("key", {"keys": args[0]}):
+                res.log.append(f"{line}  -> hard-blocked key")
+                return "skip"
+            if args[0].lower().replace(" ", "").replace("command", "cmd") in KEY_CLOSE:
+                if self._close_dead:
+                    res.log.append(f"{line}  -> not run: an earlier cmd+w closed nothing; closing is stopped for this task")
+                    return "skip"
+                self._closes += 1                  # counted even if it fails: a press is a press
+                ok, msg = self.close_tab()
+                r = SimpleNamespace(ok=ok, message=msg)
+            else:
+                r = self.b.key(args[0])
+                ok, msg = r.ok, r.message
+            if ok and args[0].lower().replace(" ", "") in KEY_CLOSE:
+                time.sleep(0.5)
+                wins = self.b.list_windows() if hasattr(self.b, "list_windows") else []
+                live = not wins or [w for w in wins if w.get("pid") == self.pid and w.get("window_id") == self.wid]
+                if not live:     # that was the window's last tab: follow the app's next window instead of erroring
+                    nxt = sorted([w for w in wins if w.get("pid") == self.pid and (w.get("title") or "").strip()],
+                                 key=lambda w: w.get("z_index", 99))
+                    if nxt:
+                        self.wid = nxt[0]["window_id"]
+                        msg = f"window closed; now in {nxt[0].get('title')!r}"
+        elif cmd == "password" and NO_PASSWORD.search(self._goal or ""):
+            # the user's own words rule it out; even their "yes" to a prompt can't come from here (seen live: a
+            # task said "Stop at the password field ... Do not type a password" and the planner tried anyway)
+            res.log.append(f"{line}  -> not run: the task says not to fill the password. Stop here: reply done with "
+                           "what the screen asks for.")
+            return "changed"
+        elif cmd == "password":
+            ok, msg = self.strong_password(int(args[0]))
+        elif cmd == "go" and args:
+            ok, msg = self.go(" ".join(args))
+        elif cmd == "open":
+            ok, what = self.open_link(" ".join(args))
+            res.log.append(f'open "{" ".join(args)}" -> {"clicked " + what if ok else what}')
+            if ok:
+                res.actions += 1
+                time.sleep(0.6)
+            return "changed"
+        elif cmd == "app":
+            ok, what = self.switch_app(" ".join(args))
+            res.log.append(f'app "{" ".join(args)}" -> {"now in " + what if ok else what}')
+            if ok:
+                time.sleep(0.3)
+            return "changed"
+        elif cmd == "note":
+            res.log.append(f'note "{" ".join(args)}"')
+            return "ok"
+        elif cmd == "find":
+            found = self.find(" ".join(args)) if args else "find needs text"
+            res.log.append(f"{line}  -> {found}")
+            return "changed"   # the deep read replaced the driver's element snapshot: re-observe for valid tokens
+        elif cmd == "scroll":
+            r = self.b.scroll(direction=(args[0] if args else "down"), amount=5)
+            ok, msg = r.ok, r.message
+        elif cmd == "wait":
+            time.sleep(0.6)
+        else:
+            res.log.append(f"{line}  -> rejected: unknown command")
+            return "skip"
+        dispatch = time.monotonic() - t0
+        res.actions += 1
+        # Re-read the window: cheap (~60 ms) and tells us whether the rest of the plan is still valid.
+        view, changed = self.settle(before, max_s=2.5 if cmd in ("click", "key", "search") else 0.4)
+        res.clocks.append({"line": line, "dispatch_s": round(dispatch, 3), "settle_s": round(time.monotonic() - t0 - dispatch, 3),
+                           "ok": ok, "changed": changed})
+        tgt = ""
+        notes = []
+        if cmd == "click" and ok and args and args[0].isdigit():
+            lab1 = re.sub(r"\s+", " ", getattr(self._last_els.get(int(args[0])), "label", "") or "").strip().lower()
+            if SUBMIT.match(lab1):
+                self._submitted.add(lab1)
+        top = getattr(self, "_top_ranked", None)
+        if cmd == "click" and ok and top and args and args[0].isdigit() and int(args[0]) == top[0]:
+            notes.append(f"(code: that item has {top[1]} views, the highest of {top[2]} results on the page; "
+                         f"most viewed = verified; report these views, the watch page need not show them)")
+        elif cmd == "click" and ok and args and args[0].isdigit():
+            mv = re.search(r"\b\d[\d.,]*\s*[KMB]\b", getattr(self._last_els.get(int(args[0])), "meta", "") or "")
+            if mv:
+                notes.append(f"(code: the item you opened has {mv.group(0)} views)")
+        if cmd in ("click", "type", "select", "search") and args and args[0].isdigit() and int(args[0]) in self._last_els:
+            e0 = self._last_els[int(args[0])]
+            tgt = f" [{e0.label[:70]}{' · ' + e0.meta if getattr(e0, 'meta', '') else ''}]"   # views/channel kept in LOG
+        note = f": {msg[:110]}" if ok and cmd in ("type", "go", "password", "select") and msg else ""
+        res.log.append(f"{line}{tgt}  -> {'ok' + note if ok else 'FAILED: ' + (msg or '')[:120]}{' (view changed)' if changed else ''}")
+        res.log += notes
+        if not ok:
+            # Same command, same error, three times: repeating it will not help (seen live: a click whose window
+            # could not be brought to the front was retried 11 times until the budget ran out). Stop and say why.
+            err = re.sub(r"\d+", "#", (msg or "")[:80])
+            fc = self.__dict__.setdefault("_fail_counts", {})
+            fc[(line, err)] = fc.get((line, err), 0) + 1
+            if fc[(line, err)] >= 3:
+                res.status, res.answer = "failed", f"stopped: '{line}' failed 3 times the same way ({(msg or '')[:120]})"
+                return "stop"
+            return "changed"  # replan from a fresh view
+        if changed and cmd in ("type", "select"):
+            # Typing usually only changes a value, and the rest of the plan stays valid. But if it added or removed
+            # elements (e.g. a textarea's text shows up as a new item) the numbers the plan uses now point at
+            # different things, so cut the plan and replan. Seen live: a stale "click 19" hit the message text and
+            # the form was never submitted.
+            shape = lambda els: {i: (e.role, e.label) for i, e in els.items() if e.role != "AXStaticText"}
+            if shape(self._last_els) != shape(self.elements) or set(self._last_els) != set(self.elements):
+                return "changed"
+        return "changed" if (changed and cmd in ("click", "key", "scroll", "search")) else "ok"
+
+    def run_steps(self, goal: str, confirmed: str = "", step_turns: int = 12) -> Result:
+        """Multi-step goals: one planner call splits the GOAL into short one-screen steps, then the lane runs each
+        step as its own small run (done per step), carrying findings forward. Authorization (Like, close,
+        apps...) is always judged against the ORIGINAL goal the user gave, never the derived steps."""
+        t0 = time.monotonic()
+        steps = self._split(goal)
+        total = Result()
+        if len(steps) <= 1:
+            return self.run(goal, confirmed)
+        found, self._closes, retried = [], 0, {}
+        deadline = t0 + self.budget_s
+        for i, step in enumerate(steps, 1):
+            left = deadline - time.monotonic()
+            if left < 5:
+                total.status = "timeout"
+                break
+            reads = bool(re.search(r"\b(report|read|check|tell|note|whether|what|which|record)\b", step, re.I))
+            sub = (f"TASK: {step}\n"
+                   + ("(This is one step of a longer task; earlier steps are complete and their results saved. "
+                      "Do not mention them.)\n" if i > 1 else "")
+                   + ("Do its actions first, then reply done with the values it asks you to report. A value already "
+                      "shown in the LOG (e.g. the views in the label of the item you clicked) counts as found."
+                      if reads else "Do it with commands now; reply done only after its action is visibly done on screen."))
+            # A step that says to switch to an app the GOAL names is done by code, not left to the planner
+            # (planners sometimes type the app's name into a browser instead).
+            m = re.match(r"\s*(?:switch|go|move|change) to (?:the )?(?:app )?[\"“]?([\w][\w ]{2,40}?)[\"”]?\s*[.]?\s*$", step, re.I)
+            if m and m.group(1).strip().lower() in goal.lower():
+                ok, what = self.switch_app(m.group(1).strip())
+                total.log.append(f'— app "{m.group(1).strip()}" (code) -> {"now in " + what if ok else what}')
+                if ok:
+                    continue
+            if re.match(r"\s*close (?:the |this |that )?(?:current |active )?(?:[\w-]+ )?(?:tab|page)\s*[.]?\s*$", step, re.I):
+                r0 = Result()
+                out = self.run_line("key cmd+w", r0, confirmed)       # still goes through the close gate
+                total.log += [f"— step {i}: {step} (code)"] + r0.log
+                if r0.status == "needs_confirmation":
+                    total.status, total.answer = r0.status, r0.answer
+                    break
+                total.actions += r0.actions
+                continue
+            print(f"[lane] step {i}/{len(steps)}: {step[:90]}", file=sys.stderr, flush=True)
+            um = re.match(r"\s*(?:go|navigate) to (?:the )?((?:https?://)?[\w-]+(?:\.[\w-]+)+(?:/\S*)?)", step, re.I)
+            if um and um.group(1).lower().rstrip(",.") in goal.lower():
+                # opening a site the GOAL names is done by code: type it into the browser's address bar
+                url = um.group(1).rstrip(",.")
+                if True:
+                    ok, what = self.go(url)
+                    total.log.append(f"— go {url} (code) -> {'ok: ' + what if ok else 'FAILED: ' + what}")
+                    total.actions += 1
+                    for _ in range(10):                    # wait until the page has real content
+                        time.sleep(0.6)
+                        if len(self.observe().splitlines()) > 40:
+                            break
+                    step = re.sub(r"^\s*(?:go|navigate) to (?:the )?[^\s,]+[,.]?\s*(?:and\s+)?(?:then\s+)?", "", step, flags=re.I) or step
+                    if len(step) < 4:
+                        continue
+            saved_budget, saved_turns = self.budget_s, self.max_turns
+            self.budget_s, self.max_turns = left, step_turns
+            self._step = step
+            # A step that only looks and reports ("stop when the code field shows; report it") needs no action.
+            # Seen live: such a step was refused as "needs a click" after the previous step had already moved on.
+            ro = _reads_only(step)
+            self._require_action = not ro and not re.match(r"^\s*(report|read|check|tell|note|look|find out)\b", step, re.I)
+            self._require_click = (not ro and bool(re.search(r"\b(open|click|press|add|submit|like|subscribe)\b",
+                                                             NEGATED.sub(" ", step), re.I)))
+            saved_eff = self.effort
+            try:
+                r = self.run(sub, confirmed, auth_goal=goal, keep_closes=True)
+            finally:
+                self.budget_s, self.max_turns, self.effort = saved_budget, saved_turns, saved_eff
+                self._require_action = self._require_click = False
+                self._step = ""
+            total.log += [f"— step {i}: {step}"] + r.log
+            total.actions += r.actions
+            total.turns += r.turns
+            total.paused_s += r.paused_s
+            total.pauses += r.pauses
+            total.clocks += r.clocks
+            total.final_view = r.final_view
+            if r.status in ("done", "partial") and r.actions == 0 and not _reads_only(step) and not re.search(
+                    r"^\s*(report|read|check|tell|note|look|find out)\b", step, re.I) and not retried.get(i):
+                # an action step claimed done without doing anything: run it once more with a plain warning
+                retried[i] = True
+                total.log.append("(step claimed done with no action; running it again)")
+                saved_budget, saved_turns, saved_eff = self.budget_s, self.max_turns, self.effort
+                self.budget_s, self.max_turns = max(5.0, deadline - time.monotonic()), step_turns
+                self.effort = "low"      # the fast setting skipped the work once; think a little this time
+                try:
+                    r = self.run(sub + "\nYou have not done this step yet: do it now with commands.", confirmed,
+                                 auth_goal=goal, keep_closes=True)
+                finally:
+                    self.budget_s, self.max_turns, self.effort = saved_budget, saved_turns, saved_eff
+                total.log += r.log
+                total.actions += r.actions
+                total.turns += r.turns
+                if r.actions == 0 and r.status in ("done", "partial"):
+                    r.status, r.answer = "failed", "the step was claimed done but nothing was done"
+            if r.status not in ("done", "partial"):
+                total.status, total.answer = r.status, f"step {i} ({step}): {r.answer}"
+                total.confirm_action = getattr(r, "confirm_action", None)   # approval request must reach the caller
+                break
+            if r.answer and not any(r.answer[:60].lower() in f.lower() or f[:60].lower() in r.answer.lower() for f in found):
+                found.append(r.answer[:200])
+        else:
+            total.status = "done"
+            total.answer = " | ".join(found)
+            try:
+                c = stream_chat([{"role": "system", "content": self.COMPOSE},
+                                 {"role": "user", "content": f"TASK: {goal}\nFINDINGS: {total.answer}\nLOG:\n"
+                                  + "\n".join(l[:160] for l in total.log[-40:])}],
+                                model=self.model, on_text=lambda d: None, reasoning_effort="none", max_tokens=300,
+                                timeout=20.0)
+                txt = (c.get("text") or "").strip()
+                if txt:
+                    total.answer = txt.removeprefix("ANSWER:").strip()
+            except Exception:
+                pass
+            if PARTIAL.search(total.answer) or "MISSING:" in total.answer:
+                total.status = "partial"
+        total.total_s = round(time.monotonic() - t0, 2)
+        return total
+
+    SPLIT = ("Split the user's computer task into the fewest short steps (max 6), each doable on one screen. "
+             "The first app (a web browser) is already open and in front: never add a step to open or switch to it. "
+             "Switching to another app the task names is its own step, written exactly 'Switch to <App name>'. "
+             "Closing a tab is its own step, written 'Close the tab'. "
+             "Never make a step that only reports or only says what not to do: such clauses stay inside the step "
+             "that opens the thing they are about. "
+             "Where the task says where to find something (e.g. 'the code is in the Inbox page') or where to stop, "
+             "keep that in the step that needs it. "
+             "Keep every name, number and condition exactly as written (e.g. 'Do not touch its Like toggle' stays in "
+             "the step it belongs to). Do not add steps the task does not ask for. One step per line, no numbering, "
+             "nothing else.")
+
+    COMPOSE = ("Write the final one-line answer to the user's task using only the FINDINGS and LOG (code notes in "
+               "the LOG are facts). Include every value the task asks to report. If one of them is not in the "
+               "FINDINGS or LOG, end with 'MISSING: <what>'. No other text.")
+
+    def _split(self, goal: str) -> list:
+        if len(re.findall(r"\b(then|and then|after that|next|finally)\b|[.;]\s", goal, re.I)) < 2:
+            return [goal]
+        try:
+            r = stream_chat([{"role": "system", "content": self.SPLIT}, {"role": "user", "content": goal}],
+                            model=self.model, on_text=lambda d: None, reasoning_effort="low", max_tokens=800)
+            steps = [re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", l).strip() for l in (r.get("text") or "").splitlines() if l.strip()]
+            # the final answer is composed by code from the findings, so a "reply with ..." step is never run
+            steps = [x for x in steps if len(x) > 3 and not re.match(r"^\s*(reply|respond|answer|report back|tell the user)\b", x, re.I)]
+            if _split_loses(goal, steps):
+                return [goal]        # a split that drops details is worse than none: run the task whole
+            return steps[:6] or [goal]
+        except Exception:
+            return [goal]
+
+    def run(self, goal: str, confirmed: str = "", auth_goal: Optional[str] = None, keep_closes: bool = False) -> Result:
+        """Run one goal. If the user presses Take Over on Bot Screen the lane pauses (nothing touches the screen),
+        and on Hand Back it re-reads the screen and carries on from what is there now. Only if he keeps control
+        longer than pause_max_s does it stop with status human_took_over."""
+        raw = self.b._b if isinstance(self.b, _Fenced) else self.b
+        self._fail_retried = self._done_rechecked = False   # one second look per run, not per Lane object
+        self._fail_counts = {}
+        self._fails = 0
+        self._submitted = set()
+        self._rank_waits = 0
+        self._req_push = 0
+        self._vetoes = 0
+        self._bad_fields, self._bad_pushes, self._note_pushes = {}, 0, 0
+        self._cur_goal, self._cur_confirmed = goal, confirmed
+        if not keep_closes:
+            self._closes = 0
+            self._close_confirm_used = self._close_dead = False
+        self._goal = auth_goal if auth_goal is not None else goal   # authorization only ever from the user's words
+        res = Result()
+        t_start = time.monotonic()
+        fenced = None
+        try:
+            fenced = self.b = _Fenced(raw, self.lease_key, self.pause_max_s)
+            if fenced.pauses:
+                res.log.append("waited: you had control when the lane started; began after Hand Back")
+            return self._run(goal, confirmed, res, t_start)
+        except HumanTookOver as e:
+            res.status, res.answer = "human_took_over", f"Stopped: {e}"[:300]
+            res.log.append("stopped: control was not handed back in time, no further actions")
+            res.total_s = round(time.monotonic() - t_start, 2)
+            return res
+        finally:
+            if fenced is not None:
+                res.paused_s, res.pauses = round(fenced.paused_s, 2), fenced.pauses
+            self.b = raw
+
+    def _look(self, res: Result) -> str:
+        while True:
+            try:
+                view = self.observe()
+                # FURTHER DOWN items come from a deep read made after observe(); _outline registers that snapshot's
+                # tokens (same document-order numbering), and deep items are re-resolved by identity at click time.
+                return view + self._outline()
+            except HandedBack:
+                res.log.append("paused: the user took over; resumed after Hand Back, re-reading the screen")
+
+    def _run(self, goal: str, confirmed: str, res: Result, t_start: float) -> Result:
+        view = self._look(res)
+        while res.turns < self.max_turns and res.status == "running":
+            if time.monotonic() - t_start - self.b.paused_s > self.budget_s:
+                res.status = "timeout"
+                break
+            res.turns += 1
+            log = "\n".join(res.log[-14:]) or "(nothing yet)"
+            msgs = [{"role": "system", "content": PLANNER},
+                    {"role": "user", "content": f"GOAL: {goal}\nCONFIRMED: {confirmed or '(none)'}\nLOG:\n{log}\n\nELEMENTS:\n{view}"}]
+            self._planner_state, self._actions_at_state = msgs[1]["content"], res.actions
+            if _DUMP:
+                with open(_DUMP, "a") as fh:
+                    fh.write(f"\n===== turn {res.turns} =====\n{msgs[1]['content']}\n")
+            buf = [""]
+            cut = threading.Event()
+            outcome = ["ok"]
+            took_over = [None]
+            lock = threading.Lock()
+
+            def handle(line: str):
+                if cut.is_set():
+                    return
+                try:
+                    o = self.run_line(line, res, confirmed)
+                except HumanTookOver as e:
+                    took_over[0] = e
+                    outcome[0] = "stop"
+                    cut.set()
+                    return
+                except HandedBack:
+                    res.log.append("paused: the user took over; resumed after Hand Back, re-reading the screen")
+                    outcome[0] = "changed"   # the rest of this plan was written for a screen that may be gone
+                    cut.set()
+                    return
+                if o in ("changed", "stop"):
+                    outcome[0] = o
+                    cut.set()
+
+            got = [0]
+
+            def on_text(d: str):
+                with lock:
+                    got[0] += len(d.strip())
+                    buf[0] += d
+                    # the model sometimes glues two commands: `search 16 "Hermes Agent"key return` -> split them
+                    buf[0] = GLUED.sub('"\n', buf[0])
+                    buf[0] = GLUED_KEY.sub("\n", buf[0])
+                    while "\n" in buf[0] and not cut.is_set():
+                        line, buf[0] = buf[0].split("\n", 1)
+                        handle(line)
+
+            t_m = time.monotonic()
+            r = None
+            pauses_before = self.b.pauses
+            try:
+                for attempt in range(3):
+                    try:
+                        r = stream_chat(msgs, model=self.model, on_text=on_text, reasoning_effort=self.effort,
+                                        stop_check=cut.is_set, max_tokens=1500, timeout=25.0)
+                    except Exception as exc:
+                        # The provider's prompt filter sometimes trips on page text (video descriptions, comments).
+                        # Retry once with only the top of the view; never retry auth/network errors here.
+                        if "did not emit a terminal response" in str(exc) and attempt < 2:
+                            res.log.append("(planner stream broke; asked again)")
+                            continue
+                        if ("flagged" in str(exc) or "Request blocked" in str(exc)) and attempt == 0:
+                            u = msgs[1]["content"]
+                            msgs = [msgs[0], {"role": "user", "content": u[:u.find("FURTHER DOWN")] if "FURTHER DOWN" in u else u[:2500]}]
+                            res.log.append("(page text tripped the provider filter; retried with the top of the page)")
+                            continue
+                        if "Request blocked" in str(exc) and attempt == 1:
+                            time.sleep(2.0)          # seen as a short-lived provider-side block; one calm retry
+                            res.log.append("(provider blocked the request; retried once after 2 s)")
+                            continue
+                        raise
+                    res.tokens_in += r["usage"].get("input_tokens") or 0
+                    res.tokens_out += r["usage"].get("output_tokens") or 0
+                    if got[0] or (r.get("text") or "").strip() or cut.is_set() or attempt == 2:
+                        break
+                    # empty reply (model emitted blank messages): ask again at once instead of wasting a turn
+                    msgs = [msgs[0], {"role": "user", "content": msgs[1]["content"] + "\n\nWrite the next command lines now."}]
+                ttft = r["ttft"]
+            except (InterruptedError, TimeoutError):
+                ttft = None
+            except Exception as exc:  # network / auth: surface, never pretend
+                if took_over[0] is None and self.b.pauses > pauses_before:
+                    ttft = None  # the stream died while we sat paused; just plan again from the fresh screen
+                else:
+                    res.status, res.answer = "error", f"planner call failed: {type(exc).__name__}: {exc}"[:300]
+                    break
+            res.model_s += time.monotonic() - t_m
+            with lock:
+                if not cut.is_set() and buf[0].strip():
+                    handle(buf[0])
+                    buf[0] = ""
+            if took_over[0] is not None:
+                raise took_over[0]
+            res.clocks.append({"turn": res.turns, "ttft_s": ttft and round(ttft, 3), "turn_s": round(time.monotonic() - t_m, 3),
+                               "out_tokens": (r.get("usage") or {}).get("output_tokens") if r else None,
+                               "text_len": len(r.get("text") or "") if r else None})
+            if r and not got[0] and not (r.get("text") or "").strip() and outcome[0] == "ok":
+                res.log.append("(planner returned no commands; answer with commands only)")
+            view = self._look(res) if outcome[0] != "stop" else view
+            if res.status == "running" and outcome[0] == "ok" and not cut.is_set():
+                # planner finished its lines without a page change and without done: loop with the same view
+                pass
+        if res.status == "running":
+            res.status = "timeout"
+        res.total_s = round(time.monotonic() - t_start, 2)
+        res.model_s = round(res.model_s, 2)
+        res.final_view = view[:3000]
+        return res
