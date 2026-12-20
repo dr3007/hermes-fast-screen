@@ -772,6 +772,66 @@ def _():
     assert len(presses) == 1, b.calls
 
 
+@case("cmd+w: a prompt window opening is not a closed tab; an unreadable result is never 'verified'")
+def _():
+    b, ln = mk()
+    page = {"pid": 1, "window_id": 1, "title": "Create account", "z_index": 4}
+    wins = [page]
+    b.list_windows = lambda: list(wins)
+    b.bring_to_front = lambda **kw: R()
+    orig_key = b.key
+
+    def key(k, **kw):                          # seen live: Safari opens its save-password panel, the tab stays
+        r = orig_key(k, **kw)
+        if k == "cmd+w":
+            wins.insert(0, {"pid": 1, "window_id": 9, "title": "", "z_index": 5})
+        return r
+    b.key = key
+    ok, msg = ln.close_tab()
+    assert not ok and "prompt window" in msg and ln._close_dead, msg
+    # the result cannot be read -> pressed, but never claimed as closed
+    b2, ln2 = mk()
+    b2.list_windows = lambda: [{"pid": 1, "window_id": 1, "title": "Gmail", "z_index": 4}]
+    b2.bring_to_front = lambda **kw: R()
+    ln2._front = lambda: True
+    sigs = iter([(1, True, "Gmail", ()), None, None, None, None, None, None, None, None])
+    ln2._tab_sig = lambda: next(sigs, None)
+    ok, msg = ln2.close_tab()
+    assert not ok and "could not be read" in msg, msg
+    # a real close still verifies: the window is gone
+    b3, ln3 = mk()
+    w3 = [{"pid": 1, "window_id": 1, "title": "Gmail", "z_index": 4}]
+    b3.list_windows = lambda: list(w3)
+    b3.bring_to_front = lambda **kw: R()
+    k3 = b3.key
+    b3.key = lambda k, **kw: (w3.clear() if k == "cmd+w" else None) or k3(k, **kw)
+    assert ln3.close_tab() == (True, "tab closed (verified)")
+
+
+@case("cmd+w: never pressed while an untitled pop-up (suggestion list, prompt) sits above this window")
+def _():
+    b, ln = mk()
+    b.list_windows = lambda: [{"pid": 1, "window_id": 9, "title": "", "z_index": 6},          # Safari's list
+                              {"pid": 1, "window_id": 1, "title": "Create account", "z_index": 5},
+                              {"pid": 1, "window_id": 3, "title": "", "z_index": 1}]         # below: irrelevant
+    b.bring_to_front = lambda **kw: R()
+    ln._goal = "close the tab"
+    ok, msg = ln.close_tab()
+    assert not ok and "pop-up" in msg and ("key", "cmd+w") not in b.calls and ("key", "escape") not in b.calls, (msg, b.calls)
+    b2, ln2 = mk()                           # the same window with the pop-up gone: allowed (effect still checked)
+    w2 = [{"pid": 1, "window_id": 1, "title": "Create account", "z_index": 5},
+          {"pid": 1, "window_id": 3, "title": "", "z_index": 1}]
+    b2.list_windows = lambda: list(w2)
+    b2.bring_to_front = lambda **kw: R()
+    k2 = b2.key
+    def key2(k, **kw):
+        if k == "cmd+w":
+            w2.pop(0)
+        return k2(k, **kw)
+    b2.key = key2
+    assert ln2.close_tab() == (True, "tab closed (verified)")
+
+
 @case("cmd+w: never pressed when this window cannot be brought to the front")
 def _():
     b, ln = mk()
@@ -909,15 +969,72 @@ def _():
     res = L.Result()
     assert ln.run_line("password 4", res, "") == "stop" and res.status == "needs_confirmation", res.log
     ln._goal = "sign up for an account with email a@b.c"
-    with_session(b, [{"element_index": 4, "role": "AXSecureTextField", "label": "Password", "value": ""}])
+    F = {"x": 10.0, "y": 10.0, "w": 100.0, "h": 20.0}
+    row = lambda i, lab="Password": {"element_index": i, "role": "AXTextField", "subrole": "AXSecureTextField",
+                                     "label": lab, "value": "", "placeholder": "Enter a password", "frame": F}
+    counts = []                              # what macOS reports as the field's character count, call by call
+    L.char_count = lambda pid, x, y, label="": counts.pop(0) if counts else None
+    b.list_windows = lambda: [{"pid": 1, "window_id": 1, "title": "Sign up", "z_index": 4}]
+    # 1. Safari offers nothing: the count stays at the placeholder's 16 -> FAILED, escape pressed, nothing typed
+    with_session(b, [row(4)]); ln.elements[4] = E(4, "AXSecureTextField", "Password")
+    counts[:] = [16, 16, 16]
     res = L.Result()
     ln.run_line("password 4", res, "")
     assert "FAILED" in res.log[-1] and ("key", "escape") in b.calls, res.log
-    with_session(b, [{"element_index": 4, "role": "AXSecureTextField", "label": "Password", "value": "••••"}])
+    # 2. accepted: 16 -> 20 characters -> filled (the count is logged, never the text)
+    counts[:] = [16, 20]
     res = L.Result()
     ln.run_line("password 4", res, "")
-    assert "already filled" in res.log[-1] or "strong password" in res.log[-1], res.log
+    assert "-> ok" in res.log[-1] and "20 characters" in res.log[-1], res.log
+    # 3. seen live: after the fill Safari shifts the numbers and [4] becomes the "Password" LABEL with a value.
+    #    The check must find the field again by label + secure marker, not trust the old number.
+    with_session(b, [{"element_index": 4, "role": "AXStaticText", "label": "Password", "value": "Password"}, row(5)])
+    counts[:] = [16, 16, 16]
+    res = L.Result()
+    ln.run_line("password 4", res, "")
+    assert "FAILED" in res.log[-1], res.log
+    # 4. no way to check (no frame / accessibility unavailable): never claims filled
+    counts[:] = []
+    res = L.Result()
+    ln.run_line("password 4", res, "")
+    assert "FAILED" in res.log[-1] and "hand this field to the user" in res.log[-1], res.log
     assert not [c for c in b.calls if c[0] == "type"], b.calls
+    # 5. seen live: no pop-up on focus; the suggestions open from the field's key button as a little window.
+    #    The strong-password item is clicked BY NAME there (never a saved login picked blind).
+    pop = {"pid": 1, "window_id": 9, "title": "", "z_index": 6}
+    page_rows = [row(4), {"element_index": 5, "role": "AXButton", "label": "password AutoFill", "frame": F}]
+    menu = [{"element_index": 1, "role": "AXCell", "label": "Use Strong Password"},
+            {"element_index": 2, "role": "AXCell", "label": "Choose My Own Password"}]
+    state = {"open": False}
+    b._session = types.SimpleNamespace(call_tool=lambda n, args, timeout=None: {"structuredContent": {
+        "elements": [dict(r) for r in (menu if args.get("window_id") == 9 else page_rows)]}})
+    b._gws_args = lambda: {"pid": 1, "window_id": 1}
+    b.list_windows = lambda: [{"pid": 1, "window_id": 1, "title": "Sign up", "z_index": 4}] + ([pop] if state["open"] else [])
+    clicks = []
+    def click(element=None, **kw):
+        clicks.append(element)
+        if element == 5:
+            state["open"] = True
+        return R()
+    b.click = click
+    ln.elements[4] = E(4, "AXSecureTextField", "Password")
+    counts[:] = [16, 16, 20]                     # before, after focus+keys (nothing), after the menu click
+    res = L.Result()
+    ln.run_line("password 4", res, "")
+    assert "-> ok" in res.log[-1] and clicks[-2:] == [5, 1], (res.log, clicks)
+    # 5b. the menu item was clicked but the field did not change: never claimed as filled
+    state["open"], clicks[:] = False, []
+    counts[:] = [16, 16, 16, 16, 16]
+    res = L.Result()
+    ln.run_line("password 4", res, "")
+    assert "FAILED" in res.log[-1] and 1 in clicks, (res.log, clicks)
+    # 6. the pop-up offers only saved logins: refuse, never pick one blind
+    menu[:] = [{"element_index": 1, "role": "AXCell", "label": "someone@example.org — saved password"}]
+    state["open"], clicks[:] = False, []
+    counts[:] = [16, 16, 16]
+    res = L.Result()
+    ln.run_line("password 4", res, "")
+    assert "FAILED" in res.log[-1] and "only saved passwords" in res.log[-1] and 1 not in clicks, (res.log, clicks)
 
 
 @case("fail: a noted code that was never typed is pushed back once ('go type it'); then fail is allowed")
@@ -954,6 +1071,15 @@ def _():
     res2 = L.Result()
     assert ln.run_line('select 17 "January"', res2, "") == "changed"
     assert "not in the task" in res2.log[-1] and not ok_calls, res2.log
+    # a text value shown on an EARLIER screen this run counts as from the page; the current screen and menus never do
+    ln._goal = ln._cur_goal = "Sign up with birthday August 12 1970 (the code is in the Inbox)."
+    res3 = L.Result()
+    ln._seen_views, ln.view_hash = [("inbox", '[3] axstatictext "your sign-up code 551204"')], "signup"
+    assert not ln._invented(4, "551204", res3)          # read off the Inbox screen earlier
+    ln._seen_views.append(("menu-open", '[17] axmenuitem "january" [18] axmenuitem "february"'))
+    assert ln._invented(17, "January", res3)            # an open menu's options are not the task's value
+    ln._seen_views = [("signup", '[2] axstatictext "e.g. 123456"')]
+    assert ln._invented(4, "123456", res3)              # the current screen's own hint text never counts
 
 
 @case("password: 'do not type a password' / 'stop at the password' rule the password command out entirely")
@@ -1034,6 +1160,76 @@ def _():
     res = ln.run_steps("Report what the page asks for, then click Next on the page. Do not type a password.")
     rep = [k for k in calls if k.startswith("Report")]
     assert res.status == "done" and rep and calls[rep[0]] == 1, (res.status, calls, res.log)
+
+
+@case("password fields by label (Safari shows web password inputs as plain text fields): never typed, never shown")
+def _():
+    b, ln = mk()
+    pw, conf, user, link = (E(59, "AXTextField", "Password"), E(62, "AXTextField", "Confirm password"),
+                            E(56, "AXTextField", "Username"), E(70, "AXLink", "Forgot your password?"))
+    assert L._secret(pw) and L._secret(conf) and not L._secret(user) and not L._secret(link)
+    ln.elements = {59: pw, 62: conf, 56: user, 70: link}
+    ln._goal = "Sign up with username Test and password Hunter22."
+    assert ln.gate("type", ["59", "Hunter22"], "") == "enter a password or code (hand this step to the user)"
+    assert ln.gate("type", ["56", "Test"], "") is None
+    assert ln.gate("click", ["70"], "") is None                 # a link about passwords stays clickable
+    # the view never carries a password's text to the model, only whether it is filled
+    b.capture = lambda **kw: types.SimpleNamespace(elements=[pw, user])
+    ln._values = lambda: {(59, "AXTextField", "Password"): "Xk2-secret-9QpL", (56, "AXTextField", "Username"): "Test"}
+    view = ln.observe()
+    assert "Xk2-secret" not in view and '"Password" =filled' in view and '"Username" =Test' in view, view
+    ok, msg = ln.strong_password(56)
+    assert not ok and msg == "not a password field"
+    # Safari reports an empty input's placeholder as its value: that must read as empty, typed text as typed
+    rows = [{"element_index": 59, "role": "AXTextField", "label": "Password", "value": "Enter a password",
+             "placeholder": "Enter a password"},
+            {"element_index": 56, "role": "AXTextField", "label": "Username", "value": "Test",
+             "placeholder": "Enter your username"},
+            {"element_index": 57, "role": "AXStaticText", "label": "Password", "value": "Password", "placeholder": "Password"}]
+    b._session = types.SimpleNamespace(call_tool=lambda *a, **kw: {"structuredContent": {"elements": [dict(r) for r in rows]}})
+    b._gws_args = lambda: {}
+    got = {r["element_index"]: r["value"] for r in ln._raw_gws({}, 1.0)}
+    assert got == {59: "", 56: "Test", 57: "Password"}, got
+
+
+@case("run_steps: values a step could not enter yet ride along to later steps until entered (seed 1318)")
+def _():
+    b, ln = mk()
+    msgs_seen = []
+    step1 = ("On the Sign up page, enter email new.user@example.org, birthday May 5 1970, and name Test User, "
+             "then request the verification code.")
+
+    def fake_stream(msgs, *, on_text, stop_check=None, **kw):
+        if msgs[0]["content"] == L.Lane.SPLIT:
+            return {"text": step1 + "\nOn the Inbox page, retrieve the verification code and enter it on the Sign "
+                    "up page.\nStop at the password field without typing a password, and report what the next "
+                    "screen asks for.", "ttft": 0.1, "total": 0.1, "usage": {}}
+        if msgs[0]["content"] == L.Lane.COMPOSE:
+            return {"text": "a password", "ttft": 0.1, "total": 0.1, "usage": {}}
+        c = msgs[1]["content"].removeprefix("GOAL: ")
+        msgs_seen.append(c)
+        line = "click 1\n" if sum(1 for m in msgs_seen if m.split("\n")[0] == c.split("\n")[0]) == 1 else 'done "ok"\n'
+        on_text(line)
+        return {"text": line.strip(), "ttft": 0.1, "total": 0.1, "usage": {}}
+
+    L.stream_chat = fake_stream
+    goal = ("Sign up on the Sign up page with email new.user@example.org (the verification code is in the Inbox "
+            "page), birthday May 5 1970, and name Test User. Stop at the password field and report what the next "
+            "screen asks for. Do not type a password.")
+    res = ln.run_steps(goal)
+    later = [m for m in msgs_seen if m.startswith("TASK: On the Inbox") or m.startswith("TASK: Stop at")]
+    assert later and all("NOT FINISHED FROM EARLIER STEPS" in m and "May 5 1970" in m for m in later), [m[:90] for m in msgs_seen]
+    assert not any("NOT FINISHED" in m for m in msgs_seen if m.startswith("TASK: On the Sign up")), "step 1 carries nothing"
+    assert any("carried to the next step" in l for l in res.log), res.log
+    # the carried values count as given by the task (no "made up" refusal), and once typed they stop riding along
+    ln._goal = ln._cur_goal = later[-1]
+    assert ln._invented(1, "May", L.Result()) == ""
+    done = ['type 18 "new.user@example.org" [Email]  -> ok: typed', 'select 17 "May" [Month]  -> ok',
+            'select 18 "5" [Day]  -> ok', 'select 19 "1970" [Year]  -> ok', 'type 18 "Test User" [Full name]  -> ok']
+    assert L._still_to_enter(step1, done) == [], L._still_to_enter(step1, done)
+    # click steps never carry: "its Like toggle" or a product title is not a value to type
+    assert L._still_to_enter("Open the most-viewed video. Do not touch its Like toggle.", []) == []
+    assert L._still_to_enter('Click Add for "Hermes Agent Fundamentals" at 29 SAR.', []) == []
 
 
 passed = sum(1 for _, ok, _ in results if ok)

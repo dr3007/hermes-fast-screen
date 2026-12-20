@@ -28,13 +28,14 @@ MUTANTS = {
     "one OK unlocks every close": ("if _covers(confirmed, k) and not self._close_confirm_used:", "if _covers(confirmed, k):"),
     "close keeps pressing after nothing closed": ("                if self._close_dead:\n", "                if False:\n"),
     "cmd+w without front check": ("        if not self._front():\n            self._close_dead = True", "        if False:\n            self._close_dead = True"),
-    "cmd+w effect not checked": ("        if before is not None and after is not None and after == before:", "        if False:"),
+    "cmd+w effect not checked": ('        if closed(after):\n            return True, "tab closed (verified)"',
+                                 '        if True:\n            return True, "tab closed (verified)"'),
     "done despite a mismatched field": ('        if cmd == "done" and self._bad_fields:', '        if False:'),
     "typed text not read back": ("        if _same_text(got, text):\n            return True", "        if True:\n            return True"),
     "old text not cleared first": ("        if before:                                   # existing text", "        if False:                                   # existing text"),
     "select trusts the menu": ("        if got is not None and _norm(got) != _norm(target):\n            return False", "        if False:\n            return False"),
     "password fill ungated": ('        if cmd == "password" and not (', '        if False and not ('),
-    "password fill not verified": ('            if filled():\n                return True, "filled', '            if True:\n                return True, "filled'),
+    # ("password fill not verified" is covered by the two "password 'filled' without a count change" mutants)
     "lossy split accepted": ("            if _split_loses(goal, steps):", "            if False:"),
     # (no mutant for "not ro" in _require_click: every click word is in ACT_VERBS and both strip negations the same
     #  way, so it never changes the result. Reporting steps are covered by the _done_rechecked case instead.)
@@ -46,6 +47,24 @@ MUTANTS = {
     "password despite 'do not'": ('        elif cmd == "password" and NO_PASSWORD.search(self._goal or ""):',
                                   '        elif cmd == "password" and False:'),
     "go accepts any text": ("        if not WEB_ADDR.match(u):", "        if False:"),
+    "menu value found on an open menu": ("        if not is_menu:\n            # A text value shown", "        if True:\n            # A text value shown"),
+    "current screen's hint counts as found": ("for h, v in (getattr(self, \"_seen_views\", None) or []) if h != self.view_hash)",
+                                              "for h, v in (getattr(self, \"_seen_views\", None) or []))"),
+    "password field only by role": ("(e.role in SECRET_ROLES and bool(SECRET_LABEL.search(e.label or \"\")))", "False"),
+    "password text shown to the model": ("            elif _secret(e):               # never show", "            elif False:               # never show"),
+    "placeholder read as typed text": ('                r["value"] = ""', "                pass"),
+    "password 'filled' without a count change (keys)": ("            if after is not None and after > 0 and after != before:\n                return True, (f\"filled with the browser's strong password ({after} characters, via",
+                                                        "            if True:\n                return True, (f\"filled with the browser's strong password ({after} characters, via"),
+    "password 'filled' without a count change (menu)": ("                    if after is not None and after > 0 and after != before:\n                        return True",
+                                                        "                    if True:\n                        return True"),
+    "password field found by old number only": ("            i = min(hits, key=lambda k: abs(k - el))", "            i = el"),
+    "saved login picked blind": ('                if pick == "saved-only":', '                if False:'),
+    "prompt window counted as a closed tab": ("        closed = lambda a: (not a[1]) or a[2] != before[2] or (",
+                                              "        closed = lambda a: a != before or (not a[1]) or a[2] != before[2] or ("),
+    "untitled pop-up ignored by the front check": ("            if top.get(\"window_id\") == self.wid:\n                return True",
+                                                   "            if max(mine, key=lambda w: w.get(\"z_index\", -1)).get(\"window_id\") == self.wid:\n                return True"),
+    "unentered values dropped between steps": ("            carry = [p for p in pending if _still_to_enter(p, total.log)]",
+                                               "            carry = []"),
 }
 orig = open(src).read()
 bad = 0

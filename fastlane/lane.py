@@ -26,6 +26,7 @@ from typing import Any, Optional
 
 from .llm import stream_chat
 from . import verify as _verify
+from .axcount import char_count
 
 PLANNER = """You operate one app window for Iris. Each turn you get the GOAL, the window's accessibility elements as
 `[n] role "label" =value`, and the LOG of commands already run. Your commands are executed on the real window
@@ -151,6 +152,47 @@ def _reads_only(step: str) -> bool:
 STOP = set("""about after again also before being from have here into just like more must only once over same some
 than that their them then there these they this those very want what when where which while will with your yours
 using page step steps""".split())
+
+
+UI_PLACE = re.compile(r"\b(?:the\s+)?(?:[A-Z][\w-]*\s+){1,3}?(?:[a-z]+\s+)?(?:page|tab|button|field|link|window|menu|app)\b")
+
+
+def _value_tokens(text: str) -> list:
+    """Values a step names that must end up typed or chosen: emails, quoted text, numbers and proper names
+    (capitalised words that are not a sentence start or part of a page/button name). Lower-cased."""
+    t = UI_PLACE.sub(" ", text)
+    out = [m.lower() for m in re.findall(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", t)]
+    t = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", " ", t)
+    for q in re.findall(r"[\"“']([^\"”']{1,80})[\"”']", t):
+        out += re.findall(r"[a-z0-9]+", q.lower())
+    for m in re.finditer(r"\b(\d+|[A-Z][a-z]+)\b", t):
+        w, before = m.group(1), t[:m.start()].rstrip()
+        if w.isdigit() or (before and before[-1] not in ".!?:;"):
+            out.append(w.lower())
+    return list(dict.fromkeys(out))
+
+
+def _still_to_enter(step: str, log: list) -> list:
+    """The values of ``step`` that no successful type / select in ``log`` contains yet. Only steps that ask to
+    enter values count: a click step's names ("its Like toggle", a product title) are never typed."""
+    if not re.search(r"\b(enter|type|fill|select|choose|pick|set|write|put)\b", NEGATED.sub(" ", step), re.I):
+        return []
+    entered = " ".join(l.lower() for l in log if l.startswith(("type ", "select ")) and "-> ok" in l)
+    return [w for w in _value_tokens(step)
+            if not re.search(rf"(?<![a-z0-9]){re.escape(w)}(?![a-z0-9])", entered)]
+
+
+STRONG_ITEM = re.compile(r"strong password|suggest(?:ed)? (?:new |strong )?password|new password", re.I)
+SECRET_LABEL = re.compile(r"\bpass(?:word|code|phrase)s?\b", re.I)
+SECRET_ROLES = ("AXTextField", "AXSecureTextField", "AXComboBox")
+
+
+def _secret(e) -> bool:
+    """A password field. Not by role alone: Safari exposes web password inputs as a plain AXTextField with no
+    secure marker (seen live on Wikipedia's sign-up page), so a text field labelled password/passcode counts."""
+    if e is None:
+        return False
+    return e.role == "AXSecureTextField" or (e.role in SECRET_ROLES and bool(SECRET_LABEL.search(e.label or "")))
 
 
 def _split_loses(goal: str, steps: list) -> bool:
@@ -312,7 +354,13 @@ class Lane:
         out = self.b._session.call_tool("get_window_state", args, timeout=timeout)
         if isinstance(self.b, _Fenced):
             self.b.check()
-        return [r for r in ((out.get("structuredContent") or {}).get("elements") or []) if isinstance(r, dict)]
+        rows = [r for r in ((out.get("structuredContent") or {}).get("elements") or []) if isinstance(r, dict)]
+        for r in rows:
+            # Safari reports an EMPTY input's placeholder as its value ("Enter a password"), so every empty field
+            # on a real page read as filled (seen live on Wikipedia's sign-up page: a false "done" got through).
+            if r.get("placeholder") and r.get("value") == r.get("placeholder") and r.get("role") != "AXStaticText":
+                r["value"] = ""
+        return rows
 
     def _values(self) -> dict:
         """Field values (text, checkbox state, selected option) straight from the driver's element list.
@@ -326,6 +374,9 @@ class Lane:
             raise
         except Exception:
             return {}
+        self._secure_idx = {r.get("element_index") for r in raw if r.get("subrole") == "AXSecureTextField"}
+        self._frames = {r.get("element_index"): (r.get("frame"), r.get("label") or "", r.get("placeholder") or "")
+                        for r in raw if r.get("role") in ("AXTextField", "AXSecureTextField")}
         return {(r.get("element_index"), r.get("role"), r.get("label") or ""): r.get("value") for r in raw}
 
     def find(self, text: str, limit: int = 6000, ctx: int = 6) -> str:
@@ -644,14 +695,20 @@ class Lane:
         els = [e for e in c.elements if e.role not in SKIP_ROLES and (e.label or e.role in TEXT_ROLES)]
         deep = {i: self.elements[i] for i in self._deep_ids if i in self.elements}
         self.elements = {e.index: e for e in c.elements}
+        for i in getattr(self, "_secure_idx", ()) or ():
+            e = self.elements.get(i)
+            if e is not None and e.role == "AXTextField":
+                e.role = "AXSecureTextField"           # Safari: AXTextField + subrole AXSecureTextField
         for i, e in deep.items():          # keep FURTHER DOWN items addressable between turns (re-resolved on click)
             self.elements.setdefault(i, e)
         lines = []
         for e in els:
             role = e.role.removeprefix("AX")
-            val = vals.get((e.index, e.role, e.label or ""))
+            val = vals.get((e.index, e.role, e.label or ""), vals.get((e.index, "AXTextField", e.label or "")))
             if e.role == "AXCheckBox" and val is not None:
                 v = " =ticked" if str(val) in ("1", "true", "True") else " =unticked"
+            elif _secret(e):               # never show a password to the model: only whether it is filled
+                v = " =filled" if val not in (None, "") and str(val) != (e.label or "") else ""
             else:
                 v = f" ={str(val)[:80]}" if val not in (None, "") else ""
             lines.append(f"[{e.index}] {role} \"{(e.label or '')[:90]}\"{v}")
@@ -660,6 +717,10 @@ class Lane:
             lines.insert(0, f"WINDOW: \"{title[:120]}\"")
         view = "\n".join(lines)
         self.view_hash = hashlib.sha1(view.encode()).hexdigest()
+        seen = getattr(self, "_seen_views", None)
+        if seen is not None and (not seen or seen[-1][0] != self.view_hash):
+            seen.append((self.view_hash, view.lower()))
+            del seen[:-12]                 # the last dozen distinct screens of this run
         return view
 
     def _invented(self, el: int, value: str, res: "Result") -> str:
@@ -670,13 +731,18 @@ class Lane:
         if not goal.strip():
             return ""
         e = self.elements.get(el)
-        if e is not None and (e.role == "AXSecureTextField" or ADDRESS.search(e.label or "")):
+        if e is not None and (_secret(e) or ADDRESS.search(e.label or "")):
             return ""                                   # passwords are never typed; addresses go through go
         is_menu = e is not None and e.role in ("AXPopUpButton", "AXComboBox", "AXMenuButton")
         if not is_menu and WRITE_ASK.search(goal):
             return ""                                   # the user asked for text the lane writes itself
         src = " ".join([goal, self._cur_goal or "", self._step or ""] +
                        [l for l in res.log if l.startswith(("note ", "find "))]).lower()
+        if not is_menu:
+            # A text value shown on an EARLIER screen of this run is from the page, not made up (seen live: the
+            # sign-up code read off the Inbox was refused 4 times). Never for menus: an open menu shows every
+            # option, which is how the January 2000 birthday was "found". The current screen never counts.
+            src += " " + " ".join(v for h, v in (getattr(self, "_seen_views", None) or []) if h != self.view_hash)
         missing = [w for w in re.findall(r"[a-z0-9]+", value.lower())
                    if not re.search(rf"(?<![a-z0-9]){re.escape(w)}(?![a-z0-9])", src)]
         if not missing:
@@ -716,15 +782,24 @@ class Lane:
             self.b.bring_to_front(pid=self.pid, window_id=self.wid)
         except Exception:
             pass
-        for _ in range(6):
+        self._front_block = ""
+        for _ in range(8):
             time.sleep(0.12)
             try:
-                mine = [w for w in self.b.list_windows() if w.get("pid") == self.pid and not w.get("off_screen")
-                        and (w.get("title") or "").strip()]
+                allw = [w for w in self.b.list_windows() if w.get("pid") == self.pid and not w.get("off_screen")]
             except Exception:
                 return True                     # cannot tell: the effect check after the action still applies
-            if not mine or max(mine, key=lambda w: w.get("z_index", -1)).get("window_id") == self.wid:   # higher = front
+            mine = [w for w in allw if (w.get("title") or "").strip() or w.get("window_id") == self.wid]
+            if not mine:
                 return True
+            top = max(allw, key=lambda w: w.get("z_index", -1))                                   # higher = front
+            if top.get("window_id") == self.wid:
+                return True
+            if max(mine, key=lambda w: w.get("z_index", -1)).get("window_id") == self.wid:
+                # Seen live: Safari's password-suggestion list is an untitled little window above the page; a cmd+w
+                # sent then closes the list, not the tab. Not dismissed here: on a save prompt, Escape = Don't Save.
+                self._front_block = ("an untitled pop-up of the app (a menu, suggestion list or prompt) is in front "
+                                     "of this window")
         return False
 
     def _tab_sig(self):
@@ -748,20 +823,33 @@ class Lane:
         task (pressing again would hit whatever is in front)."""
         if not self._front():
             self._close_dead = True
+            if getattr(self, "_front_block", ""):
+                return False, f"{self._front_block}; cmd+w not pressed (it would hit the pop-up, not the tab)"
             return False, "could not bring this window to the front; cmd+w not pressed (it would close another tab)"
         before = self._tab_sig()
         r = self.b.key("cmd+w", delivery_mode="foreground")
         if not r.ok:
             return False, r.message
+        closed = lambda a: (not a[1]) or a[2] != before[2] or (
+            a[3] is not None and before[3] is not None and len(a[3]) < len(before[3]))
+        after = None
         for _ in range(8):
             time.sleep(0.25)
             after = self._tab_sig()
-            if before is None or after is None or after != before:
+            if before is not None and after is not None and closed(after):
                 break
-        if before is not None and after is not None and after == before:
+        if before is None or after is None:
             self._close_dead = True
-            return False, "cmd+w closed nothing (same window, same tabs); closing is stopped for this task"
-        return True, "tab closed (verified)"
+            return False, "cmd+w pressed but the result could not be read; closing is stopped for this task"
+        if closed(after):
+            return True, "tab closed (verified)"
+        self._close_dead = True
+        if after[0] > before[0]:
+            # Seen live: closing a page with a filled new password opens Safari's "save this password?" panel and
+            # the tab stays open. Only this window closing / its title or tab strip changing counts as closed.
+            return False, ("cmd+w did not close the tab: a new prompt window opened instead (e.g. the browser asking "
+                           "to save a password); hand this to the user; closing is stopped for this task")
+        return False, "cmd+w closed nothing (same window, same tabs); closing is stopped for this task"
 
     def go(self, url: str) -> tuple[bool, str]:
         """Open a web address in this browser tab through the address bar (cmd+l, type, return in the foreground)
@@ -834,7 +922,7 @@ class Lane:
         macOS only routes to the active app, so a background cmd+a does nothing and new text lands in front of the
         old (seen live on X: the old draft stayed). So clear it in the foreground, check it is empty, then type.
         A short or mixed read-back is reported FAILED, never ok."""
-        secure = getattr(self.elements.get(el), "role", "") == "AXSecureTextField"
+        secure = _secret(self.elements.get(el))
         before = None if secure else self._field_text(el)
         if before:                                   # existing text: foreground clear, verified
             cleared = False
@@ -877,30 +965,107 @@ class Lane:
         """Accept the browser's suggested strong password (Safari / Apple Passwords) for a new-password field.
         The suggestion is a pop-up outside the page, invisible to the accessibility read; on focus it lists
         "Use Strong Password" first, so: focus in the foreground, down, return, then check the field is filled.
-        The password itself is never read, typed or logged by the lane."""
+        Safari hides a password field's text, so "filled" is proven by its character COUNT changing (axcount); the
+        password itself is never read, typed or logged. Seen live: checking by element number alone said "filled"
+        when Safari had shifted the numbers and that number was now the "Password" label."""
         e = self.elements.get(el)
-        if e is None or e.role != "AXSecureTextField":
+        if not _secret(e):
             return False, "not a password field"
-        def filled():
-            v = next((v for (i, role, lab), v in (self._values() or {}).items()
-                      if i == el and role == "AXSecureTextField"), None)
+        label = e.label or ""
+
+        def count() -> Optional[int]:
+            self._values()                               # fresh frames; the field's number may have shifted
             self.b.capture(mode="som", pid=self.pid, window_id=self.wid)
-            return bool(v)
-        if filled():
+            frames = getattr(self, "_frames", {}) or {}
+            secure = getattr(self, "_secure_idx", set()) or set()
+            hits = [i for i, (f, lab, ph) in frames.items() if lab == label and (i in secure or SECRET_LABEL.search(lab))]
+            if not hits:
+                return None
+            i = min(hits, key=lambda k: abs(k - el))
+            f = frames[i][0] or {}
+            if not f.get("w"):
+                return None
+            return char_count(self.pid, f["x"] + f["w"] / 2, f["y"] + f["h"] / 2, label)
+
+        before = count()
+        if before is None:
+            return False, "cannot check this password field's state here; hand this field to the user"
+        ph = next((ph for f, lab, ph in (getattr(self, "_frames", {}) or {}).values() if lab == label), "")
+        if before and before != len(ph):
             return True, "already filled"
-        for attempt in range(2):
+        for way in ("on focus", "key button"):
             c = self._fg_click(el)
             if not c.ok:
                 return False, c.message
-            time.sleep(0.6 + 0.4 * attempt)          # the suggestion pop-up takes a moment to appear
+            time.sleep(0.6)                           # the suggestion pop-up takes a moment to appear
+            if way == "key button":
+                # Seen live (Wikipedia, X): Safari often shows no pop-up on focus; its suggestions open from the small
+                # key button inside the focused field ("password AutoFill"), as a separate little window.
+                try:
+                    rows = self._raw_gws(self.b._gws_args(), 15.0)
+                    wins0 = {w.get("window_id") for w in self.b.list_windows() if w.get("pid") == self.pid}
+                finally:
+                    self.b.capture(mode="som", pid=self.pid, window_id=self.wid)
+                fi = next((r.get("element_index") for r in rows if r.get("label") == label and
+                           (r.get("subrole") == "AXSecureTextField" or r.get("role") == "AXSecureTextField")), el)
+                btn = [r.get("element_index") for r in rows if r.get("role") == "AXButton"
+                       and "autofill" in str(r.get("label")).lower() and 0 < r.get("element_index", -99) - fi <= 3]
+                if not btn:
+                    break
+                if not self.b.click(element=btn[0]).ok:
+                    break
+                time.sleep(1.0)
+                pick = self._pick_suggestion(wins0)
+                if pick == "saved-only":
+                    self.b.key("escape", delivery_mode="foreground")
+                    return False, ("the browser offered only saved passwords, no new strong password; "
+                                   "hand this field to the user")
+                if pick == "clicked":
+                    time.sleep(0.6)
+                    after = count()
+                    if after is not None and after > 0 and after != before:
+                        return True, (f"filled with the browser's strong password ({after} characters; saved by "
+                                      "the browser; not read)")
+                    self.b.key("escape", delivery_mode="foreground")
+                    continue
             self.b.key("down", delivery_mode="foreground")
             time.sleep(0.15)
             self.b.key("return", delivery_mode="foreground")
-            time.sleep(0.5)
-            if filled():
-                return True, "filled with the browser's strong password (saved by the browser; not read)"
+            time.sleep(0.6)
+            after = count()
+            if after is not None and after > 0 and after != before:
+                return True, (f"filled with the browser's strong password ({after} characters, via the {way}; "
+                              "saved by the browser; not read)")
             self.b.key("escape", delivery_mode="foreground")
-        return False, "no browser password suggestion appeared; hand this field to the user"
+            time.sleep(0.3)
+        return False, "no browser password suggestion was accepted (the field did not change); hand this field to the user"
+
+    def _pick_suggestion(self, wins0: set) -> str:
+        """In the browser's password pop-up (a new small window), click the strong / new password item by name.
+        'clicked' | 'saved-only' (readable, but only saved logins are offered) | 'unreadable' (fall back to keys)."""
+        try:
+            new = [w.get("window_id") for w in self.b.list_windows()
+                   if w.get("pid") == self.pid and w.get("window_id") not in wins0]
+        except Exception:
+            return "unreadable"
+        for wid in new:
+            try:
+                out = self.b._session.call_tool("get_window_state", {"pid": self.pid, "window_id": wid}, timeout=8.0)
+            except Exception:
+                continue
+            rows = [r for r in ((out.get("structuredContent") or {}).get("elements") or []) if isinstance(r, dict)]
+            labels = [(r.get("element_index"), str(r.get("label") or "")) for r in rows]
+            hit = next((i for i, lab in labels if STRONG_ITEM.search(lab)), None)
+            if hit is not None:
+                try:
+                    self.b.capture(mode="som", pid=self.pid, window_id=wid)
+                    ok = self.b.click(element=hit).ok
+                finally:
+                    self.b.capture(mode="som", pid=self.pid, window_id=self.wid)
+                return "clicked" if ok else "unreadable"
+            if any(lab for _, lab in labels):
+                return "saved-only" if any(re.search(r"@|saved|password", lab, re.I) for _, lab in labels) else "unreadable"
+        return "unreadable"
 
     # ---------- gate ----------
     def gate(self, cmd: str, args: list[str], confirmed: str) -> Optional[str]:
@@ -938,7 +1103,7 @@ class Lane:
                 return None if _covers(confirmed, label) else action
         if cmd == "type" and len(args) >= 2:
             e = self.elements.get(int(args[0]))
-            if e is not None and e.role == "AXSecureTextField":
+            if _secret(e):
                 return "enter a password or code (hand this step to the user)"
         if cmd == "password" and not (_authorizes(self._goal, ["password"]) or _covers(confirmed, "password")
                                       or re.search(r"\bsign ?up|create (an |your |a new )?account|register\b",
@@ -1380,7 +1545,8 @@ class Lane:
         total = Result()
         if len(steps) <= 1:
             return self.run(goal, confirmed)
-        found, self._closes, retried = [], 0, {}
+        found, self._closes, retried, pending = [], 0, {}, []
+        self._seen_views = []                                  # one task: screens carry across its steps
         deadline = t0 + self.budget_s
         for i, step in enumerate(steps, 1):
             left = deadline - time.monotonic()
@@ -1388,7 +1554,13 @@ class Lane:
                 total.status = "timeout"
                 break
             reads = bool(re.search(r"\b(report|read|check|tell|note|whether|what|which|record)\b", step, re.I))
+            # Values an earlier step named but could not enter yet (its field had not appeared: seen live, a
+            # sign-up step gave the birthday before the site asked for it) ride along until they are entered.
+            carry = [p for p in pending if _still_to_enter(p, total.log)]
+            pending = carry
             sub = (f"TASK: {step}\n"
+                   + ("NOT FINISHED FROM EARLIER STEPS (when these fields are on screen, enter them too; skip any "
+                      "already filled): " + " | ".join(carry) + "\n" if carry else "")
                    + ("(This is one step of a longer task; earlier steps are complete and their results saved. "
                       "Do not mention them.)\n" if i > 1 else "")
                    + ("Do its actions first, then reply done with the values it asks you to report. A value already "
@@ -1474,6 +1646,10 @@ class Lane:
                 break
             if r.answer and not any(r.answer[:60].lower() in f.lower() or f[:60].lower() in r.answer.lower() for f in found):
                 found.append(r.answer[:200])
+            if not _reads_only(step) and _still_to_enter(step, total.log):
+                pending.append(step)
+                total.log.append(f"(values not entered yet, carried to the next step: "
+                                 f"{', '.join(_still_to_enter(step, total.log)[:6])})")
         else:
             total.status = "done"
             total.answer = " | ".join(found)
@@ -1537,6 +1713,8 @@ class Lane:
         self._req_push = 0
         self._vetoes = 0
         self._bad_fields, self._bad_pushes, self._note_pushes = {}, 0, 0
+        if not keep_closes or getattr(self, "_seen_views", None) is None:
+            self._seen_views = []          # screens seen this task (kept across the steps of one run_steps)
         self._cur_goal, self._cur_confirmed = goal, confirmed
         if not keep_closes:
             self._closes = 0
