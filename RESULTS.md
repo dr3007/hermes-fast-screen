@@ -100,15 +100,39 @@ Getting there exposed five gaps, each now with an offline case and a mutation ch
 Known limit: right after a password fill, Safari can ignore the first `cmd+w`. The lane reports "closed nothing" and
 stops closing (it never presses again); the test's own cleanup closes the window a few seconds later.
 
+## Stopping at the password, and hidden codes (24 December 2026)
+
+Eight sign-ups and eight composer replacements per version on the local fixture, same seeds, scored by its records.
+"Before" is the last internal version without the stop rules, not the previous public commit.
+
+| | before | now |
+|---|---|---|
+| sign-up passed | 8/8 | 8/8 |
+| sign-up ended as "done" (the others stopped to ask for approval) | 1/8 | 7/8 |
+| pressed Continue on the password page although told to stop there | 2/8 | 0/8 |
+| composer passed | 8/8 | 8/8 |
+| mean time, sign-up / composer | 53.9 s / 21.7 s | 53.6 s / 27.0 s |
+| accounts created | 0 | 0 |
+
+A page with invented secrets in a real window: password, PINs, a one-time code, six one-digit boxes and their repeats
+in the text did not show up in the view or in `find`; ordinary values did.
+
+Known limits. In these cases a run could end as "done" too early, if the done-check is wrong as well:
+
+- a step with extra work after a dash, colon or bracket ("Stop at the password field - enter the phone number")
+- a login page that also offers "Continue with Apple" or "Continue with Google"
+- a change-password page that asks for the new password
+
 ## Test suite at this commit
 
 | check | result |
 |---|---|
-| offline cases | 66/66 |
+| offline cases | 88/88 |
+| hiding of PINs and codes, offline | 23/23 |
 | mutation checks (`mutate_new.py`): each safety guard switched off must fail the suite | 43 mutants, 0 survived |
 | mutation checks (`mutate_gate.py`, `mutate_fence.py`) | both caught (exit 1 as expected) |
-| plugin end to end incl. approval prompt (no human / "no" / "yes") | 6/6 |
-| Safari address bar + verified tab closing, other window untouched | 5/5 |
-| Safari strong password on Wikipedia, text never read | 6/6 |
-| sign-up wizard, live, scored by the fixture's records | 8/8 (1322 rerun after lost output) |
-| composer replacement, live | 2/2 |
+| sign-up wizard, live, scored by the fixture's records | 8/8 |
+| composer replacement, live | 8/8 |
+
+Last run on 20 December 2026 and not repeated for this commit: plugin end to end incl. approval prompt 6/6, Safari
+address bar and tab closing 5/5, Safari strong password on Wikipedia 6/6.

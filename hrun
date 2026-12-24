@@ -1,22 +1,31 @@
 #!/bin/sh
 # Run a script with the same Python and import path as the installed `hermes` command (the lane imports Hermes's
-# computer_use backend, approval gate and Bot Screen lease). Overrides: HERMES_PYTHON, HERMES_AGENT_DIR.
+# computer_use backend, approval gate and Bot Screen lease). A source install is tried first, then the macOS app
+# (Hermes Agent.app, v1.0.8+). Overrides: HERMES_PYTHON, HERMES_AGENT_DIR, HERMES_APP_PAYLOAD.
 set -eu
 H="$(command -v hermes || true)"
 PY="${HERMES_PYTHON:-}"
 if [ -z "$PY" ] && [ -n "$H" ]; then
   PY="$(sed -n 's/^exec \([^ ]*python3[0-9.]*\) .*/\1/p' "$H" | head -1)"
 fi
+SITE=""
+APP="${HERMES_APP_PAYLOAD:-/Applications/Hermes Agent.app/Contents/Resources/agent-payload}"
+if [ -z "$PY" ] && [ -d "$APP/hermes-agent" ]; then
+  PY="$(ls -d "$APP"/tools/python-*/bin/python3 2>/dev/null | head -1)"
+  SITE="$(ls -d "$APP"/venv/lib/python3*/site-packages 2>/dev/null | head -1)"
+  HERMES_AGENT_DIR="${HERMES_AGENT_DIR:-$APP/hermes-agent}"
+fi
 [ -n "$PY" ] || { echo "hrun: set HERMES_PYTHON to the python3 your hermes install uses" >&2; exit 2; }
 AGENT="${HERMES_AGENT_DIR:-$HOME/.hermes/hermes-agent}"
 [ -d "$AGENT" ] || { echo "hrun: set HERMES_AGENT_DIR to your hermes-agent source folder" >&2; exit 2; }
 exec "$PY" -I -c "
-import os, sys, runpy
+import os, sys, site, runpy
 os.environ.pop('PYTHONHOME', None); os.environ.pop('PYTHONPATH', None); os.environ.pop('VIRTUAL_ENV', None)
+sys.argv[2] and site.addsitedir(sys.argv[2])
 sys.path.insert(0, sys.argv[1]); sys._hermes_pin_default_home = True
 import hermes_bootstrap
 os.environ.get('HERMES_HOME') or os.environ.__setitem__('HERMES_HOME', os.path.expanduser('~/.hermes'))
-script = sys.argv[2]; sys.argv = sys.argv[2:]
+script = sys.argv[3]; sys.argv = sys.argv[3:]
 sys.path.insert(0, os.path.dirname(os.path.abspath(script)))
 runpy.run_path(script, run_name='__main__')
-" "$AGENT" "$@"
+" "$AGENT" "$SITE" "$@"

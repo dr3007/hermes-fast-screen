@@ -100,7 +100,8 @@ def _handle(args, **kw):
             if not pid:
                 return None
             # run_steps: multi-step goals are split into one-screen steps; a single-step goal runs as before
-            return Lane(b, pid=pid, window_id=wid, budget_s=budget).run_steps(goal, confirmed=confirmed)
+            lane = Lane(b, pid=pid, window_id=wid, budget_s=budget)
+            return lane.hide_result(lane.run_steps(goal, confirmed=confirmed))   # no PIN or code leaves in the result
 
     t0 = time.monotonic()
     res = run_once("")

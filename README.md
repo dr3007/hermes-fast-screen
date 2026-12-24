@@ -38,11 +38,17 @@ Bot Screen lease, and the agent falls back to normal computer use when the lane 
     character count changing (macOS accessibility count; the text is never read)
   - password fields are recognised by their label too, because Safari reports web password inputs as plain text
     fields. A placeholder Safari reports as a value counts as empty
+  - PINs and one-time codes (English and Arabic labels, one-box-per-digit fields) show only as filled in the view, the
+    log and the result. A code that the task says where to find is noted and entered, not asked for
+  - "stop at the password field" in the task is enforced: the lane does not press the button that sends the form there,
+    does not fill the password, and sends a "done" back once if a value of the task was never entered
   - a multi-step goal keeps an earlier step's values (a birthday the site had not asked for yet) and passes them on
     until they are entered
-- **Independent done-check (optional).** When the planner says "done" after acting, a small decision model looks at
-  the screen and can veto it (never approve it). It fails open if the service is down. With it on, a flaky shop test
-  went from 7/11 to 17/17.
+- **Independent done-check.** When the planner says "done" after acting, a small decision model reads the screen text
+  and can veto it. If that model has no key or gives no answer, the planner's provider is asked instead; only if both
+  fail does "done" pass unchecked. One other use: when the task says to stop at the password and the planner asks for
+  it there, the run ends as done if code finds every value entered and the check agrees. Otherwise the question
+  reaches you. With the check on, a flaky shop test went from 7/11 to 17/17.
 - **Safety.** Delete / remove / pay / buy / send / post / sign-out / password steps are held. The tool itself raises
   Hermes's human approval prompt with the exact action. The calling model has no parameter to approve anything.
   No answer, a "no", or nobody present (cron, `-q`) means `declined`. A "yes" unlocks that one element once.
@@ -53,8 +59,9 @@ Bot Screen lease, and the agent falls back to normal computer use when the lane 
 
 - macOS with Hermes Agent installed from source, `computer_use` working (cua-driver) and Bot Screen.
 - Planner: `gpt-6-luna` through Hermes's `openai-codex` provider (ChatGPT subscription, no API key).
-- Optional done-check: an OpenCode Go key in `OPENCODE_GO_API_KEY` (or `~/.hermes/.env`). Without it the check is
-  off and everything else works. Set `FASTLANE_VERIFY=0` to switch it off explicitly.
+- Done-check: uses an OpenCode Go key in `OPENCODE_GO_API_KEY` (or `~/.hermes/.env`) if there is one, else
+  `gpt-6-luna` through the same provider as the planner. The checking service gets the screen text and the log, with
+  passwords, PINs and codes hidden where the lane recognises them. Set `FASTLANE_VERIFY=0` to switch it off.
 
 ## Install
 
@@ -68,11 +75,12 @@ Tell the agent to try `screen_task` first for one-window screen work (for exampl
 
 ## Tests
 
-`./hrun` runs a script with the same Python the installed `hermes` command uses.
+`./hrun` runs a script with the same Python the installed `hermes` command uses (source install or the macOS app).
 
 | What | Command | Needs the screen |
 | --- | --- | --- |
 | Offline cases (fake driver, fake planner) | `./hrun tests/test_lane_offline.py` | no |
+| Hiding of PINs and codes, offline | `./hrun tests/test_hidden_codes.py` | no |
 | Mutation checks: each safety guard switched off must make the offline suite fail | `./hrun tests/mutate_new.py`, `tests/mutate_gate.py`, `tests/mutate_fence.py` | no |
 | Plugin end to end, incl. the approval prompt (no human, "no", "yes") | `./hrun tests/plugin_e2e.py` | yes |
 | Sign-up wizard and composer replacement, scored by the fixture's records | `./hrun tests/live_signup_fixes.py signup 1317` | yes |

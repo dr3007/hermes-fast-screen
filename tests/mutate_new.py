@@ -22,8 +22,8 @@ MUTANTS = {
     "rank half-loaded page": ("                if cur is not None and cur == prev:", "                if cur is not None:"),
     "duplicate submit allowed": ("and lab0 in self._submitted", "and False"),
     "most-viewed ranking ignored": ("            if top is None or (top[0] != int(args[0])", "            if False and (top[0] != int(args[0])"),
-    "derived steps authorize": ("auth_goal=goal, keep_closes=True)\n            finally:\n                self.budget_s, self.max_turns, self.effort",
-                                "auth_goal=sub, keep_closes=True)\n            finally:\n                self.budget_s, self.max_turns, self.effort"),
+    "derived steps authorize": ("auth_goal=goal, keep_closes=True)\n            finally:\n                self._before = []\n                self.budget_s, self.max_turns, self.effort",
+                                "auth_goal=sub, keep_closes=True)\n            finally:\n                self._before = []\n                self.budget_s, self.max_turns, self.effort"),
     # fixes from the real sign-up run
     "one OK unlocks every close": ("if _covers(confirmed, k) and not self._close_confirm_used:", "if _covers(confirmed, k):"),
     "close keeps pressing after nothing closed": ("                if self._close_dead:\n", "                if False:\n"),
@@ -44,14 +44,14 @@ MUTANTS = {
     "noted value dropped on fail": ("            if todo:\n                self._note_pushes", "            if False:\n                self._note_pushes"),
     "made-up values allowed": ("        if not missing:\n            return \"\"\n        return (f\"{value!r} is not in the task",
                                "        if True:\n            return \"\"\n        return (f\"{value!r} is not in the task"),
-    "password despite 'do not'": ('        elif cmd == "password" and NO_PASSWORD.search(self._goal or ""):',
+    "password despite 'do not'": ('        elif cmd == "password" and (NO_PASSWORD.search(_NOT_STOPPING.sub(" ", self._goal or "")) or _stops_at_password(self._goal)):',
                                   '        elif cmd == "password" and False:'),
     "go accepts any text": ("        if not WEB_ADDR.match(u):", "        if False:"),
     "menu value found on an open menu": ("        if not is_menu:\n            # A text value shown", "        if True:\n            # A text value shown"),
     "current screen's hint counts as found": ("for h, v in (getattr(self, \"_seen_views\", None) or []) if h != self.view_hash)",
                                               "for h, v in (getattr(self, \"_seen_views\", None) or []))"),
     "password field only by role": ("(e.role in SECRET_ROLES and bool(SECRET_LABEL.search(e.label or \"\")))", "False"),
-    "password text shown to the model": ("            elif _secret(e):               # never show", "            elif False:               # never show"),
+    "password text shown to the model": ("            elif self._is_private(e.index):   # never show", "            elif False:   # never show"),
     "placeholder read as typed text": ('                r["value"] = ""', "                pass"),
     "password 'filled' without a count change (keys)": ("            if after is not None and after > 0 and after != before:\n                return True, (f\"filled with the browser's strong password ({after} characters, via",
                                                         "            if True:\n                return True, (f\"filled with the browser's strong password ({after} characters, via"),
@@ -68,6 +68,9 @@ MUTANTS = {
 }
 orig = open(src).read()
 bad = 0
+base = subprocess.run([os.path.join(root, "hrun"), "tests/test_lane_offline.py"], cwd=root, capture_output=True, text=True)
+if base.returncode != 0:         # a suite that cannot run would count every mutant as killed
+    sys.exit("the offline suite does not pass unchanged, so nothing can be checked:\n" + (base.stdout + base.stderr)[-600:])
 try:
     only = [x.strip() for x in os.environ.get("ONLY", "").split(",") if x.strip()]   # ONLY="name,name" reruns a few
     for name, (a, b) in MUTANTS.items():

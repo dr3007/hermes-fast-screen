@@ -27,6 +27,7 @@ from typing import Any, Optional
 from .llm import stream_chat
 from . import verify as _verify
 from .axcount import char_count
+from . import linux_roles as _captions, view as _view_rules
 
 PLANNER = """You operate one app window for Iris. Each turn you get the GOAL, the window's accessibility elements as
 `[n] role "label" =value`, and the LOG of commands already run. Your commands are executed on the real window
@@ -123,6 +124,14 @@ PAGE_ERROR = re.compile(r"\b(error|could not|couldn.t|failed|try again|invalid|i
 ACTION_GOAL = re.compile(r"\b(add|create|submit|send|post|move|delete|remove|fill|enter|book|buy|like|subscribe|tick|upload|save)\b", re.I)
 SUBMIT = re.compile(r"^(add|submit|save|create|post|send|place|confirm|book|publish|upload)\b")
 GLUED_KEY = re.compile(r"(?<=\+[\[\]])(?=(?:click|type|key|search|ensure|select|wait|find|note|app|open|go|scroll|done|fail|ask)\b)")
+# "click 9type 19 ..." -> two commands. Only from the start of a line, so quoted text is never cut.
+GLUED_NUM = re.compile(r"(?m)^(\s*`?(?:click|password) \d+)(?=(?:click|type|key|search|ensure|select|wait|find|note|app|open|go|password|scroll|done|fail|ask)\b)")
+
+
+def _unglue(text: str) -> str:
+    return GLUED_NUM.sub(r"\1\n", GLUED_KEY.sub("\n", GLUED.sub('"\n', text)))
+
+
 PARTIAL = re.compile(r"\b(unavailable|not (visible|found|available|shown|present)|couldn.t|could not|can.t|cannot|"
                      r"unknown|n/a)\b", re.I)
 RISKY = re.compile(r"\b(delete|remove|erase|destroy|discard|trash|empty|wipe|drop|unsubscribe|send|pay|payment|purchase|"
@@ -177,9 +186,139 @@ def _still_to_enter(step: str, log: list) -> list:
     enter values count: a click step's names ("its Like toggle", a product title) are never typed."""
     if not re.search(r"\b(enter|type|fill|select|choose|pick|set|write|put)\b", NEGATED.sub(" ", step), re.I):
         return []
+    return _not_entered(step, log)
+
+
+def _not_entered(text: str, log: list) -> list:
     entered = " ".join(l.lower() for l in log if l.startswith(("type ", "select ")) and "-> ok" in l)
-    return [w for w in _value_tokens(step)
+    return [w for w in _value_tokens(text)
             if not re.search(rf"(?<![a-z0-9]){re.escape(w)}(?![a-z0-9])", entered)]
+
+
+# "the verification code is in the Inbox page", "get the code from the Mail tab": the task itself says where a
+# one-time code can be read. "Enter the code in the box" and promo, postal or area codes say nothing of the kind.
+CODE_SOURCE = re.compile(
+    r"\b(?:(?:get|read|find|take|copy|fetch|use|look up)\b[^.;()]{0,40}?\bcode\b[^.;(),]{0,30}?\b(?:from|in|on)"
+    r"|(?:[\w-]+ )?code\s+(?:is|was|will be|arrives|comes|appears|shows)\b[^.;(),]{0,30}?\b(?:in|on|from|to|at))"
+    r"\s+(?:the |my |your )?[^.;(),]{3,40}", re.I)
+OTHER_CODE = re.compile(r"\b(?:cvv|cvc|tracking|order|booking|promo|discount|coupon|gift|voucher|post(?:al)?|zip|area|country|dial(?:ling)?|source|qr|bar)[ -]?code\b", re.I)
+NOT_A_PAGE = re.compile(r"\b(?:card|box|boxes|field|instructions?|back of)\b", re.I)
+# "Stop at the password field", "stop when it asks for a password": the page with that field is where the task ends.
+_NOT_STOPPING = re.compile(r"\b(?:not|don['\u2019]?t|never|without|can['\u2019]?t|shouldn['\u2019]?t|mustn['\u2019]?t|no need)\s+(?:(?:to|ever|just|simply|only)\s+)*"
+                           r"(?:stop|pause|halt|finish|end)(?:ping|ing)?\b"
+                           r"|(?:لا|بدون|دون|بلا|لن|من غير)\s+(?:أن\s+|ان\s+)?\w*(?:توقف|تقف)", re.I)
+_STOP_AT_PASSWORD = re.compile(
+    r"\b(?:(?:stop|pause|halt)(?:ping|ing)?\b(?:(?!\b(?:and|then|not)\b)[^.;\n]){0,20}?|(?:finish|end)\s+(?=at|before|when|once))"
+    r"\b(at|before|on|when|once)\b(?:(?!\b(?:not|after|and|using|username|with (?!a |the ))\b)[^.,;\n]){0,40}?\bpassword\b"
+    r"(?P<then>\s*[:=]|\s+(?:is|was|gets|has been)\s+(?!required|needed|asked|requested|shown|visible|next)\w+)?", re.I)
+_STOP_AT_PASSWORD_AR = re.compile(r"توقف[^.؛\n]{0,20}?(?:عند|قبل)[^.؛،\n]{0,20}?(?:كلمة|كلمه) (?:المرور|السر)")
+
+
+def _stops_at_password(goal: str) -> bool:
+    """The user's own words end the task at the password field. "Do not stop at the password", "stop at the inbox, my
+    password is ..." and "stop when the password is saved" do not."""
+    goal = _NOT_STOPPING.sub(" ", goal or "")
+    return bool(_STOP_AT_PASSWORD_AR.search(goal)) or any(
+        not m.group("then") or m.group(1).lower() == "before" for m in _STOP_AT_PASSWORD.finditer(goal))
+
+
+SENDS_FORM = re.compile(r"(?:continue|submit|create|sign ?-?up|sign ?-?in|log ?-?in|register|join|finish|confirm|proceed|get started|set password)\b"
+                        r"|next\b(?! (?:month|year|week|day|slide|image|photo|track|page)\b)|(?:agree|accept) (?:and|&)"
+                        r"|(?:save|update|apply)(?: (?:changes|settings|details|password|(?:and|&) .*))?$"
+                        r"|(?:التالي|متابعة|استمرار|إنشاء|انشاء|تسجيل|إرسال|ارسال|تأكيد|حفظ|إنهاء|موافق)", re.I)
+# A link mostly leads to another page; only a bare label like these is a button in disguise.
+LINK_SENDS = re.compile(r"(?:continue|next|submit|finish|confirm|proceed|done|save|التالي|متابعة|استمرار|إرسال|ارسال|تأكيد|حفظ|إنهاء)[\s\u203a\u00bb\u2192>]*", re.I)
+# An ask for nothing but the new password. With any other word (a name, a code, terms, "current", "log in") the user sees it.
+_ASKS_PASSWORD = set("""enter type choose create set fill provide pick need give supply a an the your new strong password field into in for to of
+and account sign up signup continue proceed finish complete setting setup on this page form box requires required requested by it is""".split())
+NOT_BUTTONS = {"AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXHeading"}
+NEW_ACCOUNT = re.compile(r"(?:create|sign ?-?up|register|join|get started)\b|(?:إنشاء|انشاء)", re.I)
+LOG_IN = re.compile(r"(?:log ?-?in|sign ?-?in)\b|(?:تسجيل الدخول|دخول)", re.I)
+NEEDS_CODE = re.compile(r"\b(sign(?:ing)?[ -]?(?:up|in)|log(?:ging)?[ -]?in|register|verify|verification|enter|type|confirm)\b", re.I)
+CODE_VALUE = re.compile(r"(?<![\w.,-])(?:\d{4,8}|\d{3}[ -]\d{3})(?![\w-]|[.,]\d)")
+
+
+def _code_source(goal) -> str:
+    """The words of the user's task that say where a one-time code is, or ""."""
+    for m in CODE_SOURCE.finditer(goal or ""):
+        if not OTHER_CODE.search(m.group(0)) and not NOT_A_PAGE.search(m.group(0)):
+            return re.sub(r"\s+", " ", m.group(0)).strip()
+    return ""
+
+
+def _code_entered(log: list) -> int:
+    """Index of the last log line that typed a one-time code into its field, or -1."""
+    return max((i for i, l in enumerate(log) for m in [re.match(r'type \d+ ".*" \[([^\]]*)\]\s+-> ok', l)]
+                if m and re.search(r"\bcode\b", m.group(1), re.I) and not OTHER_CODE.search(m.group(1))
+                and not re.search(r"\bsecurity\b", m.group(1), re.I)), default=-1)      # that may be a card's
+
+
+_CODE_NAME = (r"(?:the |my |your |that )?(?:(?:verification|confirmation|sign-?up|sign-?in|log-?in|one-time|security|e?mailed|email) )*code")
+_CODE_PARTS = (      # (pattern of a whole part, whose place its last group names)
+    (re.compile(rf"(?:get|read|find|take|copy|fetch|retrieve|look up|use|note|enter|type) {_CODE_NAME}(?: (?:from|in|on|at) (.+))?"), "source"),
+    (re.compile(r"(?:open|go to|switch to) (.+)"), "source"),
+    (re.compile(rf"(?:enter|type|submit|use|copy|note)(?: (?:it|{_CODE_NAME}))?(?: (?:in|into|on|at) (.+))?"), "form"),
+    (re.compile(r"(?:return|go back|switch back)(?: to (.+))?"), "form"))
+_FORM_WORDS = set("sign up signup in verification registration code form field".split())
+_PLACE_FILL = set("the my your page tab app window screen".split())
+ANOTHER_CODE = re.compile(r"\b(second|another|new|next|other|report|tell|say)\b", re.I)
+
+
+def _code_step_done(step: str, goal: str, log: list, elements=()) -> bool:
+    """A step that only fetches and enters the code, after the code was entered and accepted. Seen live: the planner's
+    split asked for the code a second time and the run looped until time was up. Leaving out a step that still has work
+    in it would be worse, so every part of it must match in full; anything not understood runs."""
+    at = _code_entered(log)
+    if at < 0 or ANOTHER_CODE.search(step) or OTHER_CODE.search(step) or RISKY.search(step) or not re.search(r"\bcode\b", step, re.I):
+        return False
+    if not _code_source(goal) or len(CODE_SOURCE.findall(goal)) > 1:
+        return False
+    # accepted: a field that was not there before the code was filled after it, and the page asks for no code now
+    filled = [(i, m.group(1).lower()) for i, l in enumerate(log) for m in [re.match(r"(?:type|select) .* \[([^\]]*)\]\s+-> ok", l)] if m]
+    if not {f for i, f in filled if i > at} - {f for i, f in filled if i <= at}:
+        return False
+    if any(e.role in TEXT_ROLES and re.search(r"\bcode\b", e.label or "", re.I) for e in elements):
+        return False
+    words = lambda t: set(re.findall(r"[^\W_]+", (t or "").lower())) - _PLACE_FILL
+    source = words(re.split(r"\b(?:in|on|from|to|at)\b", _code_source(goal), flags=re.I)[-1])
+    for part in re.split(r"[,;.]|\band\b|\bthen\b", step, flags=re.I):
+        part = re.sub(r"\s+", " ", part).strip().lower()
+        if part and not any(m and words(m.group(1)) <= (source if kind == "source" else _FORM_WORDS)
+                            for p, kind in _CODE_PARTS for m in [p.fullmatch(part)]):
+            return False
+    return True
+
+
+_STOP_PARTS = (
+    re.compile(r"(?:stop|stopping|pause|finish)(?: (?:there|here|(?:at|on|before|when) .*\bpassword\b.*))?"),
+    re.compile(r"(?:continue|proceed|go|move)(?: on)? (?:to|until) (?:the )?password (?:field|page|screen|step)"),
+    re.compile(r"(?:do not|don['\u2019]?t|without) (?:type|typing|enter|entering|fill|filling|choose|choosing|create|creating) (?:a |the |any )?password"),
+    re.compile(r"(?:report|tell me|say) (?:what|which)\b.*\b(?:screen|page|field)\b.*\b(?:asks?|asking|wants?|requires?|requests?)(?: for)?(?: without (?:typing|entering) (?:a |the |any )?password)?"))
+
+
+def _only_stop_left(step: str, goal: str, log: list) -> bool:
+    """A step with nothing in it but stopping at the password, saying what that screen asks for, and a code that was already
+    entered. Every part must match in full; anything else runs."""
+    if ANOTHER_CODE.search(re.sub(r"\b(?:next (?=screen|page)|report\b|tell\b|say\b)", " ", step, flags=re.I)) or OTHER_CODE.search(step) or RISKY.search(step):
+        return False
+    words = lambda t: set(re.findall(r"[^\W_]+", (t or "").lower())) - _PLACE_FILL
+    source = words(re.split(r"\b(?:in|on|from|to|at)\b", _code_source(goal) or "", flags=re.I)[-1])
+    code = _code_entered(log) >= 0 and len(CODE_SOURCE.findall(goal)) == 1
+    parts = [re.sub(r"\s+", " ", p).strip().lower() for p in re.split(r"[,;.]|\band\b|\bthen\b", step, flags=re.I)]
+    split = [q for p in parts if p for q in re.split(r" (?=without (?:typing|entering|filling))", p)]
+    return bool(split) and all(
+        any(p.fullmatch(part) for p in _STOP_PARTS)
+        or code and any(m and words(m.group(1)) <= (source if kind == "source" else _FORM_WORDS)
+                        for p, kind in _CODE_PARTS for m in [p.fullmatch(part)])
+        for part in split)
+
+
+def _untyped_codes(log: list) -> list:
+    """Noted values with a digit (a code, a number) that no successful type command holds."""
+    noted = [v for l in log for m in [re.match(r'note "(.+?)"', l)] if m
+             for v in re.findall(r"\b[A-Za-z0-9-]{4,}\b", m.group(1)) if re.search(r"\d", v)]
+    typed = " ".join(l for l in log if l.startswith("type ") and "-> ok" in l)
+    return [v for v in noted if v not in typed]
 
 
 STRONG_ITEM = re.compile(r"strong password|suggest(?:ed)? (?:new |strong )?password|new password", re.I)
@@ -193,6 +332,27 @@ def _secret(e) -> bool:
     if e is None:
         return False
     return e.role == "AXSecureTextField" or (e.role in SECRET_ROLES and bool(SECRET_LABEL.search(e.label or "")))
+
+
+MASK = "••••"
+
+
+def _caption_private(text) -> bool:
+    """Does a field's caption name a password, PIN or one-time code (English or Arabic)? Doubt hides."""
+    try:
+        return bool(text) and _captions._caption_is_secret(str(text)) is not False
+    except Exception:
+        return True
+
+
+def _code_boxes(rows: list) -> tuple[set, list, list]:
+    """One box per digit: (element numbers of the boxes, the codes standing in them, the rows as view.py reads them).
+    The search is view.py's own, so both always agree on what a code is."""
+    R = _view_rules
+    elements = [e for e in map(R._record, rows) if e is not None]
+    R._settle_placeholders(elements)
+    runs = R._find_code_runs(elements)
+    return ({f["index"] for run in runs for f in run}, [c for run in runs for c in R._code_run_secrets(run)], elements)
 
 
 def _split_loses(goal: str, steps: list) -> bool:
@@ -345,6 +505,76 @@ class Lane:
         self._last_vals: dict = {}
         self._close_dead = False
         self._bad_fields: dict = {}        # fields whose read-back did not match what was typed
+        self._private_idx: set = set()     # fields of the newest read whose text is never shown (password, PIN, code)
+        self._private_vals: list = []      # what stood in them during this task: (4+ characters, "password" | "code")
+        self._private_forms = None         # the same, prepared for searching; None = make it anew
+        self._private_pieces: dict = {}    # rows of the newest read that are a piece of a repeated code: number -> (role, text)
+        self._private_short: set = set()   # the same for 1-3 characters, newest read only
+
+    # ---------- private fields ----------
+    # A PIN or one-time code stands in an ordinary text box on many sites, so the driver hands out its text. It is
+    # used here only to compare; the planner, the done-check, the log and the result see =filled or ••••. Whether a
+    # code may be TYPED is a separate question (_secret, gate, _invented) and is unchanged.
+    def _note_private(self, rows: list) -> None:
+        idx, short = set(), set()
+
+        def add(v, label="", kind="password"):
+            v = "" if v is None else str(v)
+            if not v.strip(" •*·.●") or (v == label and _caption_private(label)):
+                return                                  # empty, bullets, or the driver repeating the caption
+            if len(v) < 4:
+                short.add(_view_rules._nfkc(v).strip())
+            else:
+                self._add_private(v, kind)
+
+        for r in rows:
+            role, sub = str(r.get("role") or ""), r.get("subrole")
+            if (role == "AXSecureTextField" or sub == "AXSecureTextField" or role in TEXT_ROLES and
+                    (_caption_private(r.get("label")) or _caption_private(r.get("placeholder")))):
+                idx.add(r.get("element_index"))
+                add(r.get("value"), str(r.get("label") or ""))
+        boxes, codes, elements = _code_boxes(rows)
+        idx |= boxes
+        for c in codes:
+            add(c, kind="code")
+        self._private_idx, self._private_short = idx, short
+        pieces = _view_rules._pieces_to_hide(elements, self._forms()) if self._private_vals else {}
+        self._private_pieces = {e["index"]: (e["role"], _view_rules._element_text(e)[0].strip()) for e in elements if id(e) in pieces}
+
+    def _add_private(self, value: str, kind: str = "password") -> None:
+        if (value, kind) not in self._private_vals:
+            self._private_vals.append((value, kind))
+            self._private_forms = None
+
+    def _forms(self):
+        if self._private_forms is None:
+            self._private_forms = _view_rules._Secrets(self._private_vals)
+        return self._private_forms
+
+    def _is_private(self, el: int) -> bool:
+        e = self.elements.get(el)
+        return el in self._private_idx or _secret(e) or (
+            e is not None and e.role in TEXT_ROLES and _caption_private(e.label))
+
+    def _hide(self, text) -> str:
+        """`text` without anything that stood in a private field (also spaced, dashed or in Arabic digits)."""
+        t = str(text or "")
+        if self._private_short and _view_rules._nfkc(t).strip() in self._private_short:
+            return MASK
+        if not self._private_vals:
+            return t
+        out = _view_rules._hide_secret_text(t, self._forms())
+        # a half-typed code read a moment earlier must not leave the other half standing
+        return re.sub(rf"[^\W_]*{MASK}[^\W_]*", MASK, out) if out != t else t
+
+    def hide_result(self, res: "Result") -> "Result":
+        """The result on its way out of the lane. confirm_action stays: it must match the button it asks about."""
+        res.answer, res.final_view = self._hide(res.answer), self._hide(res.final_view)
+        res.log = [self._hide(l) for l in res.log]
+        for c in res.clocks:
+            if "line" in c:
+                c["line"] = self._hide(c["line"])
+        return res
 
     # ---------- observation ----------
     def _raw_gws(self, args: dict, timeout: float):
@@ -360,6 +590,7 @@ class Lane:
             # on a real page read as filled (seen live on Wikipedia's sign-up page: a false "done" got through).
             if r.get("placeholder") and r.get("value") == r.get("placeholder") and r.get("role") != "AXStaticText":
                 r["value"] = ""
+        self._note_private(rows)
         return rows
 
     def _values(self) -> dict:
@@ -391,11 +622,20 @@ class Lane:
         """Read-only search over a much deeper accessibility walk than the planner's view (which the driver cuts
         at ~120 nodes in document order). Returns matches with the following items, where table values live."""
         raw = self._raw_gws({**self.b._gws_args(), "max_elements": limit}, 30.0)
-        items = []
+        items, box = [], None
         for r in raw:
             if not isinstance(r, dict):
                 continue
             lab, val = str(r.get("label") or "").strip(), str(r.get("value") or "").strip()
+            if box is not None and r.get("role") == "AXStaticText" and (lab or val) == box:
+                box = None                              # the text item inside a private box
+                continue
+            box = None
+            if r.get("element_index") in self._private_idx:
+                box, val = val or None, "filled" if val and val != lab else ""
+            lab, val = self._hide(lab), self._hide(val)
+            if r.get("element_index") in self._private_pieces:
+                lab, val = MASK, ""
             s = lab if (not val or val == lab) else (f"{lab}={val}" if lab else val)
             if re.fullmatch(r"[\[\]\d•·,.\s]{1,4}", s or " "):   # footnote markers like [2], bullets
                 continue
@@ -443,6 +683,8 @@ class Lane:
         META = re.compile(r"^(\d[\d.,]*\s*[KMB]?( views?)?|.+ ago|Verified|Sponsored|Live|LIVE|New|\d+:\d\d(:\d\d)?)$")
 
         def lbl(x):
+            if x.get("element_index") in self._private_pieces:
+                return MASK
             return " ".join(str(x.get("label") or "").split())
 
         def is_title(x):
@@ -482,7 +724,8 @@ class Lane:
             idx = r.get("element_index")
             self.elements[idx] = SimpleNamespace(index=idx, role=role, label=lab, deep=True, meta=" · ".join(ctx[:4]))
             self._deep_ids.add(idx)
-            lines.append(f"[{idx}] {kind} \"{lab[:90]}\"{state}" + (" · " + " · ".join(ctx[:4]) if ctx else ""))
+            lines.append(f"[{idx}] {kind} \"{self._hide(lab)[:90]}\"{state}"
+                         + (" · " + " · ".join(self._hide(c) for c in ctx[:4]) if ctx else ""))
             if len(lines) >= max_lines:
                 break
         addr = next((str(x.get("value") or "") for x in raw[:40] if x.get("role") == "AXTextField"
@@ -537,7 +780,7 @@ class Lane:
             if idx not in self.elements:
                 self.elements[idx] = SimpleNamespace(index=idx, role="AXLink", label=lab, deep=True, meta=shown_n)
                 self._deep_ids.add(idx)
-            rows.append(f"[{idx}] \"{lab[:80]}\" · {shown_n}")
+            rows.append(f"[{idx}] \"{self._hide(lab)[:80]}\" · {shown_n}")
         return rows if len(cards) >= 2 else []
 
     def open_link(self, text: str, limit: int = 6000) -> tuple[bool, str]:
@@ -573,7 +816,7 @@ class Lane:
         if best.get("role") == "AXCheckBox":
             was = "ticked" if str(best.get("value")) in ("1", "true", "True") else "unticked"
             lab += f" (toggle was {was}, now {'unticked' if was == 'ticked' else 'ticked'})"
-        return True, lab
+        return True, self._hide(lab)
 
     def _fg_click(self, element: int):
         """Foreground click; if the driver cannot verify the window as frontmost (another Chrome window or a
@@ -701,20 +944,32 @@ class Lane:
                 e.role = "AXSecureTextField"           # Safari: AXTextField + subrole AXSecureTextField
         for i, e in deep.items():          # keep FURTHER DOWN items addressable between turns (re-resolved on click)
             self.elements.setdefault(i, e)
-        lines = []
+        lines, box = [], None
+        # Pieces of a code are found in the read before this capture. Where both agree the row number decides; when the
+        # page moved in between, or that read failed, every row with the role and text of a piece is hidden.
+        same = lambda i: (e := self.elements.get(i)) is not None and (e.role, (e.label or "").strip()) == self._private_pieces[i]
+        moved = set() if vals and all(map(same, self._private_pieces)) else set(self._private_pieces.values())
         for e in els:
             role = e.role.removeprefix("AX")
+            if box is not None and e.role == "AXStaticText" and (not vals or (e.label or "") == box):
+                box = None                     # the text item inside a private box (values unread: any text there)
+                continue
+            box = None
+            if (e.role, (e.label or "").strip()) in moved or not moved and e.index in self._private_pieces:
+                lines.append(f"[{e.index}] {role} \"{MASK}\"")
+                continue
             val = vals.get((e.index, e.role, e.label or ""), vals.get((e.index, "AXTextField", e.label or "")))
             if e.role == "AXCheckBox" and val is not None:
                 v = " =ticked" if str(val) in ("1", "true", "True") else " =unticked"
-            elif _secret(e):               # never show a password to the model: only whether it is filled
-                v = " =filled" if val not in (None, "") and str(val) != (e.label or "") else ""
+            elif self._is_private(e.index):   # never show a password, PIN or code: only whether it is filled
+                box = str(val if val is not None else "")
+                v = " =filled" if box and (box != (e.label or "") or not _caption_private(e.label)) else ""
             else:
-                v = f" ={str(val)[:80]}" if val not in (None, "") else ""
-            lines.append(f"[{e.index}] {role} \"{(e.label or '')[:90]}\"{v}")
+                v = f" ={self._hide(val)[:80]}" if val not in (None, "") else ""
+            lines.append(f"[{e.index}] {role} \"{self._hide(e.label)[:90]}\"{v}")
         title = self._window_title()
         if title:                          # which page this is (seen live: inbox and sign-up pages mixed up)
-            lines.insert(0, f"WINDOW: \"{title[:120]}\"")
+            lines.insert(0, f"WINDOW: \"{self._hide(title)[:120]}\"")
         view = "\n".join(lines)
         self.view_hash = hashlib.sha1(view.encode()).hexdigest()
         seen = getattr(self, "_seen_views", None)
@@ -922,7 +1177,9 @@ class Lane:
         macOS only routes to the active app, so a background cmd+a does nothing and new text lands in front of the
         old (seen live on X: the old draft stayed). So clear it in the foreground, check it is empty, then type.
         A short or mixed read-back is reported FAILED, never ok."""
-        secure = _secret(self.elements.get(el))
+        secure, private = _secret(self.elements.get(el)), self._is_private(el)
+        if private and len(text) >= 4:
+            self._add_private(text)                  # hidden from the first keystroke on
         before = None if secure else self._field_text(el)
         if before:                                   # existing text: foreground clear, verified
             cleared = False
@@ -939,7 +1196,8 @@ class Lane:
                     cleared = True
                     break
             if not cleared:
-                return False, f"could not clear the field; it still shows {(left or '')[:80]!r}"
+                return False, ("could not clear the field" if private else
+                               f"could not clear the field; it still shows {(left or '')[:80]!r}")
             r = self.b.type_text(text=text, delivery_mode="foreground")
         else:
             self.b.click(element=el)
@@ -959,6 +1217,8 @@ class Lane:
             return ok, "typed (field could not be read back)"
         if _same_text(got, text):
             return True, "typed; read back the same"
+        if private:
+            return False, f"the field holds {len(got)} characters, not the {len(text)}-char text asked for (not shown)"
         return False, f"the field shows {got[:90]!r} ({len(got)} chars), not the {len(text)}-char text asked for"
 
     def strong_password(self, el: int) -> tuple[bool, str]:
@@ -1251,13 +1511,45 @@ class Lane:
             res.status, res.answer = "partial", f"NOT VERIFIED: {why[:200]}"
             res.log.append(f"{line}  -> a field still does not match; reported as partial")
             return "stop"
+        if cmd == "ask" and not confirmed and self._stopped_at_password(" ".join(args), res):
+            # Seen live in 4 of 7 good sign-ups: the work was done and the run ended by asking for the password. Pushing
+            # the ask back is worse: pressed like that the planner made up a password (held) or ran out of time.
+            pr = self.verify(self._stop_state(res))
+            if pr is not None and pr >= 0.5:
+                fields = [(e.label or "").strip() for e in self.elements.values() if (e.role in TEXT_ROLES or "secure" in (e.role or "").lower())
+                          and not re.search(r"\bsearch\b|\burl\b", e.label or "", re.I)]
+                res.status, res.answer = "done", ("Stopped at the password field, as the task says. This screen asks for: "
+                                                  + ", ".join(dict.fromkeys(f for f in fields if f)) + ".")
+                self._stop_ok = True
+                res.log.append(f"{line}  -> not needed: the task says to stop here, its values are entered and the check of the screen agrees")
+                return "stop"
+        if cmd in ("click", "key", "ask", "search") and _stops_at_password(self._goal) and self._sends_form(cmd, args, res.log) and not (
+                confirmed and cmd == "click" and _words(getattr(self.elements.get(int(args[0])), "label", "")) <= _words(confirmed)):
+            # Seen live 17 times: the name filled, then Continue pressed on the password page the task said to stop at.
+            self._stop_pushes = getattr(self, "_stop_pushes", 0) + 1
+            if cmd != "ask" or self._stop_pushes <= 2:
+                res.log.append(f"{line}  -> not run: the task says to stop at the password field and it is on screen. "
+                               "Fill what is still missing above it, then reply done with what the screen asks for.")
+                return "changed"
+        if cmd in ("ask", "done") and getattr(self, "_code_pushes", 0) < 2 and _code_source(self._goal):
+            # The task says where the code is. Seen live: the planner asked the user for it, or read it and stopped.
+            said, todo = " ".join(args), _untyped_codes(res.log)
+            if cmd == "ask":
+                push = (re.search(r"\bcode\b", said, re.I) and not RISKY.search(said) and not SECRET_LABEL.search(said))
+            else:
+                push = (todo and NEEDS_CODE.search(CODE_SOURCE.sub(" ", self._goal))
+                        and not (getattr(self, "_step", "") and _reads_only(self._step)))
+            if push:
+                self._code_pushes = getattr(self, "_code_pushes", 0) + 1
+                res.log.append(f"{line}  -> not accepted: the task says where the code is ({_code_source(self._goal)}) and "
+                               "entering it needs no approval. " +
+                               (f"You noted {todo[-1]}: open the page that asks for it with its link, type it there and continue."
+                                if todo else "Open that page with its link, note the code, go back and type it."))
+                return "changed"
         if cmd == "fail" and getattr(self, "_note_pushes", 0) < 1:
             # A value it noted (a code, a number) and never typed anywhere: the job is to carry it to the page that
             # asks for it. Seen live: a code read from an inbox, then "fail: the code was entered" with no typing.
-            noted = [v for l in res.log for m in [re.match(r'note "(.+?)"', l)] if m
-                     for v in re.findall(r"\b[A-Za-z0-9-]{4,}\b", m.group(1)) if re.search(r"\d", v)]
-            typed = " ".join(l for l in res.log if l.startswith("type ") and "-> ok" in l)
-            todo = [v for v in noted if v not in typed]
+            todo = _untyped_codes(res.log)
             if todo:
                 self._note_pushes = getattr(self, "_note_pushes", 0) + 1
                 res.log.append(f"{line}  -> not accepted: you noted {todo[-1]} but have not typed it anywhere yet. "
@@ -1282,6 +1574,14 @@ class Lane:
             res.log.append(f"{line}  -> nothing was done yet; re-reading the window once to confirm")
             time.sleep(0.5)
             return "changed"
+        if cmd == "done" and not getattr(self, "_missing_push", 0) and _stops_at_password(self._goal) and self._password_shown():
+            # The check of the screen alone said yes to 35 of 768 recorded password pages with a value missing or different.
+            missing = _not_entered(getattr(self, "_step", "") or self._goal, self._whole_log(res))
+            if missing:
+                self._missing_push = 1
+                res.log.append(f"{line}  -> not accepted: the log does not show these values of the task being entered: {', '.join(missing[:6])}. "
+                               "Enter what is missing and leave the password empty; if it is already on screen, reply done again.")
+                return "changed"
         if (cmd == "done" and self.verify is not None
                 and (res.actions > 0 or ACTION_GOAL.search(NEGATED.sub(" ", getattr(self, "_cur_goal", "") or "")))
                 and not (self._step and _reads_only(self._step))
@@ -1289,7 +1589,9 @@ class Lane:
             # Independent check of the screen after the work (veto only, fail-open). Catches "clicked Add but the
             # item never appeared / the page shows an error" and "claims done without doing anything", which the
             # click-happened rules above cannot see.
-            if getattr(self, "_actions_at_state", -1) == res.actions and getattr(self, "_planner_state", ""):
+            if _stops_at_password(self._goal) and self._password_shown():
+                state = self._stop_state(res)
+            elif getattr(self, "_actions_at_state", -1) == res.actions and getattr(self, "_planner_state", ""):
                 state = self._planner_state     # nothing ran since the planner's read: judge that same screen
             else:
                 time.sleep(0.4)                 # actions ran in this reply: let the page update land, read again
@@ -1297,6 +1599,13 @@ class Lane:
                 log = "\n".join(res.log[-14:]) or "(nothing yet)"
                 state = f"GOAL: {self._cur_goal}\nCONFIRMED: {self._cur_confirmed or '(none)'}\nLOG:\n{log}\n\nELEMENTS:\n{view}"
             pr = self.verify(state)
+            self._stop_ok = pr is not None and pr >= 0.5 and self._at_the_stop(res)
+            if pr is None and res.actions == 0 and getattr(self.b, "mutations", 0) == 0:
+                # Seen live: the check had no answer (its plan was used up) and "done" passed with the old text on screen.
+                res.status = "partial"
+                res.answer = "NOT VERIFIED: nothing was done and the check of the screen gave no answer. The planner said: " + " ".join(args)
+                res.log.append(f"{line}  -> nothing was done and nothing confirms it; reported as partial")
+                return "stop"
             if pr is not None and pr < _verify.VETO_BELOW:
                 if getattr(self, "_vetoes", 0) < 2:
                     self._vetoes = getattr(self, "_vetoes", 0) + 1
@@ -1360,6 +1669,10 @@ class Lane:
                 res.log.append(f"{line}  -> not run: '{el0.label}' was already pressed in this step; the page shows "
                                "the result. Check it and reply done.")
                 return "changed"
+        if cmd in ("type", "select", "search", "go") and MASK in line:
+            res.log.append(f"{line}  -> not run: {MASK} stands for hidden text, not for a value. Use the exact value "
+                           "the task gives; if it gives none, this field is the user's to fill.")
+            return "changed"
         blocked = self.gate(cmd, args, confirmed)
         if blocked:
             res.status, res.confirm_action = "needs_confirmation", blocked
@@ -1401,7 +1714,7 @@ class Lane:
             ok, msg = r.ok, r.message
         elif cmd == "ensure":
             ok, msg = self.ensure(int(args[0]), args[1].lower() == "on")
-            res.log.append(f"{line} [{self.elements[int(args[0])].label[:50]}]  -> {'ok: ' if ok else 'FAILED: '}{msg}")
+            res.log.append(f"{line} [{self._hide(self.elements[int(args[0])].label)[:50]}]  -> {'ok: ' if ok else 'FAILED: '}{msg}")
             res.actions += 1
             return "changed"
         elif cmd == "search" and len(args) >= 2:
@@ -1452,7 +1765,7 @@ class Lane:
                     if nxt:
                         self.wid = nxt[0]["window_id"]
                         msg = f"window closed; now in {nxt[0].get('title')!r}"
-        elif cmd == "password" and NO_PASSWORD.search(self._goal or ""):
+        elif cmd == "password" and (NO_PASSWORD.search(_NOT_STOPPING.sub(" ", self._goal or "")) or _stops_at_password(self._goal)):
             # the user's own words rule it out; even their "yes" to a prompt can't come from here (seen live: a
             # task said "Stop at the password field ... Do not type a password" and the planner tried anyway)
             res.log.append(f"{line}  -> not run: the task says not to fill the password. Stop here: reply done with "
@@ -1471,7 +1784,7 @@ class Lane:
             return "changed"
         elif cmd == "app":
             ok, what = self.switch_app(" ".join(args))
-            res.log.append(f'app "{" ".join(args)}" -> {"now in " + what if ok else what}')
+            res.log.append(f'app "{" ".join(args)}" -> {"now in " + self._hide(what) if ok else what}')
             if ok:
                 time.sleep(0.3)
             return "changed"
@@ -1512,7 +1825,8 @@ class Lane:
                 notes.append(f"(code: the item you opened has {mv.group(0)} views)")
         if cmd in ("click", "type", "select", "search") and args and args[0].isdigit() and int(args[0]) in self._last_els:
             e0 = self._last_els[int(args[0])]
-            tgt = f" [{e0.label[:70]}{' · ' + e0.meta if getattr(e0, 'meta', '') else ''}]"   # views/channel kept in LOG
+            tgt = f" [{self._hide(e0.label)[:70]}{' · ' + self._hide(e0.meta) if getattr(e0, 'meta', '') else ''}]"   # views/channel kept in LOG
+        msg = self._hide(msg)
         note = f": {msg[:110]}" if ok and cmd in ("type", "go", "password", "select") and msg else ""
         res.log.append(f"{line}{tgt}  -> {'ok' + note if ok else 'FAILED: ' + (msg or '')[:120]}{' (view changed)' if changed else ''}")
         res.log += notes
@@ -1546,6 +1860,7 @@ class Lane:
         if len(steps) <= 1:
             return self.run(goal, confirmed)
         found, self._closes, retried, pending = [], 0, {}, []
+        self._stop_ok = False
         self._seen_views = []                                  # one task: screens carry across its steps
         deadline = t0 + self.budget_s
         for i, step in enumerate(steps, 1):
@@ -1558,7 +1873,18 @@ class Lane:
             # sign-up step gave the birthday before the site asked for it) ride along until they are entered.
             carry = [p for p in pending if _still_to_enter(p, total.log)]
             pending = carry
+            if _code_step_done(step, goal, total.log, self.elements.values()):
+                total.log.append(f"— step {i}: {step} (left out: the code was already entered and the form went on)")
+                continue
+            if getattr(self, "_stop_ok", False) and self._password_shown() and _only_stop_left(step, goal, total.log):
+                # Seen live in 3 of 8 runs: all was done and stopped at the password, then the planner got lost in this step.
+                total.log.append(f"— step {i}: {step} (left out: the task already stopped at the password field)")
+                continue
             sub = (f"TASK: {step}\n"
+                   + ("(The code was already entered in an earlier step. Get or enter it again only if the screen asks "
+                      "for it again or says it was wrong.)\n"
+                      if re.search(r"\bcode\b", step, re.I) and _code_source(goal) and _code_entered(total.log) >= 0
+                      and not ANOTHER_CODE.search(step) and len(CODE_SOURCE.findall(goal)) == 1 else "")
                    + ("NOT FINISHED FROM EARLIER STEPS (when these fields are on screen, enter them too; skip any "
                       "already filled): " + " | ".join(carry) + "\n" if carry else "")
                    + ("(This is one step of a longer task; earlier steps are complete and their results saved. "
@@ -1610,8 +1936,10 @@ class Lane:
                                                              NEGATED.sub(" ", step), re.I)))
             saved_eff = self.effort
             try:
+                self._before = list(total.log)
                 r = self.run(sub, confirmed, auth_goal=goal, keep_closes=True)
             finally:
+                self._before = []
                 self.budget_s, self.max_turns, self.effort = saved_budget, saved_turns, saved_eff
                 self._require_action = self._require_click = False
                 self._step = ""
@@ -1631,9 +1959,11 @@ class Lane:
                 self.budget_s, self.max_turns = max(5.0, deadline - time.monotonic()), step_turns
                 self.effort = "low"      # the fast setting skipped the work once; think a little this time
                 try:
+                    self._before = list(total.log)
                     r = self.run(sub + "\nYou have not done this step yet: do it now with commands.", confirmed,
                                  auth_goal=goal, keep_closes=True)
                 finally:
+                    self._before = []
                     self.budget_s, self.max_turns, self.effort = saved_budget, saved_turns, saved_eff
                 total.log += r.log
                 total.actions += r.actions
@@ -1712,7 +2042,9 @@ class Lane:
         self._rank_waits = 0
         self._req_push = 0
         self._vetoes = 0
-        self._bad_fields, self._bad_pushes, self._note_pushes = {}, 0, 0
+        self._bad_fields, self._bad_pushes, self._note_pushes, self._code_pushes = {}, 0, 0, 0
+        self._stop_pushes = self._missing_push = 0
+        self._stop_ok = False          # only the step just before counts: a later one may have left the page
         if not keep_closes or getattr(self, "_seen_views", None) is None:
             self._seen_views = []          # screens seen this task (kept across the steps of one run_steps)
         self._cur_goal, self._cur_confirmed = goal, confirmed
@@ -1720,6 +2052,9 @@ class Lane:
             self._closes = 0
             self._close_confirm_used = self._close_dead = False
         self._goal = auth_goal if auth_goal is not None else goal   # authorization only ever from the user's words
+        source = _code_source(self._goal)
+        if source and not _code_source(goal):    # the split into steps dropped it (seen live)
+            goal += f"\n(From the full task: {source}.)"
         res = Result()
         t_start = time.monotonic()
         fenced = None
@@ -1738,7 +2073,106 @@ class Lane:
                 res.paused_s, res.pauses = round(fenced.paused_s, 2), fenced.pauses
             self.b = raw
 
+    def _password_shown(self) -> bool:
+        # A plain text field labelled Password counts (Safari shows one like that); a one-time passcode does not.
+        return any(e.role in SECRET_ROLES and re.search(r"\bpassword\b|(?:كلمة|كلمه) (?:المرور|السر)", e.label or "", re.I)
+                   or "secure" in (e.role or "").lower() or e.index in (getattr(self, "_secure_idx", None) or ())
+                   for e in self.elements.values())
+
+    def _stopped_at_password(self, said: str, res: Result) -> bool:
+        """The planner asks for the password, and nothing else, on the page where the user's task stops."""
+        words = set(re.findall(r"[^\W_]+", said.lower()))
+        return "password" in words and not words - _ASKS_PASSWORD and not LOG_IN.search(said) and self._at_the_stop(res)
+
+    def _at_the_stop(self, res: Result) -> bool:
+        """The page where the user's task stops, with every value of the whole task entered. What this rule cannot judge (an
+        Arabic task, a task without values, a login page) is not taken as the stop."""
+        if self.verify is None or self._bad_fields or not (_stops_at_password(self._goal) and self._password_shown()):
+            return False
+        buttons = [(e.label or "").strip() for e in self.elements.values() if e.role == "AXButton"]
+        if any(LOG_IN.match(l) for l in buttons) and not any(SENDS_FORM.match(l) and not LOG_IN.match(l) for l in buttons):
+            return False
+        log = self._whole_log(res)
+        return (bool(_value_tokens(self._goal)) and not re.search(r"[\u0600-\u06ff]", self._goal)
+                and not _untyped_codes(log) and not _not_entered(self._goal, log))
+
+    def _whole_log(self, res: Result) -> list:
+        """The log of the steps before this one, too."""
+        return list(getattr(self, "_before", None) or []) + res.log
+
+    def _stop_state(self, res: Result) -> str:
+        """What the done-check sees on that page. A step's own text does not say where the task stops, and the last 14 log
+        lines no longer hold what was typed on the first pages of a long form: finished sign-ups were refused for both."""
+        view = self._look(res)
+        whole = self._whole_log(res)
+        log = "\n".join(l[:200] for l in whole[-40:]) or "(nothing yet)"
+        for v in {v for l in whole for m in [re.match(r'note "(.+?)"', l)] if m for v in CODE_VALUE.findall(m.group(1))}:
+            if v not in self._goal:
+                log = log.replace(v, MASK)          # a one-time code: that it was typed is enough
+        # Every value of the whole task is in: judge by the task itself (116 of 128 finished screens accepted, by a step's text 45 of 72).
+        goal = self._cur_goal if _not_entered(self._goal, whole) else self._goal
+        return (f"GOAL: {goal}\n(The user's full task says to stop at the password field, and a password field is on screen now. The "
+                f"password must stay empty and the form must not be sent.)\nCONFIRMED: {self._cur_confirmed or '(none)'}\nLOG:\n{log}\n\nELEMENTS:\n{view}")
+
+    def _sends_form(self, cmd: str, args: list, log: list) -> bool:
+        """The command would send the form of a page that shows a password field."""
+        if not self._password_shown():
+            return False
+        el = self.elements.get(int(args[0])) if args and args[0].isdigit() else None
+        role = (getattr(el, "role", "") or "")
+        label = (getattr(el, "label", "") or "").strip()
+        if cmd == "key":
+            return bool(args) and re.split(r"\+", args[0].lower().replace(" ", ""))[-1] in ("return", "enter", "space")
+        if cmd == "search":           # types and presses Return
+            return el is not None and not re.search(r"\bsearch\b", label, re.I) and not ADDRESS.search(label)
+        if cmd == "ask":
+            m = re.search(r"\b(?:click|press|tap)(?: on)?(?: the)? [\"'“]?([^\"'”]+)", " ".join(args), re.I)
+            role, label = "AXButton", m.group(1).strip() if m else ""
+        if role in TEXT_ROLES or role in NOT_BUTTONS or "secure" in role.lower():
+            return False
+        # A login page has a password field too, and "Create account" there is the way in, not the end.
+        texts = [e for e in self.elements.values() if e.role in TEXT_ROLES and "secure" not in e.role.lower()]
+        texts = [e for e in texts if not re.search(r"\bsearch\b|\burl\b", e.label or "", re.I)]        # the browser's own bar
+        vals, typed = getattr(self, "_last_vals", None) or {}, False
+        for l in log:
+            typed = (typed or bool(re.match(r"(?:type|select) .*-> ok", l))) and not re.match(r"click .*-> ok", l)
+        filled = not vals or typed or any(str(vals.get((e.index, e.role, e.label or "")) or "").strip() for e in texts)
+        if "Link" in role:
+            return bool(LINK_SENDS.fullmatch(label) or (NEW_ACCOUNT.match(label) or LOG_IN.match(label)) and filled)
+        buttons = [(e.label or "").strip() for e in self.elements.values() if e.role in ("AXButton", "AXLink")]
+        if re.fullmatch(r"ok|okay|done", label, re.I):         # a date picker has one too, next to the button that sends
+            return not any(SENDS_FORM.match(b) for b in buttons)
+        if not SENDS_FORM.match(label):
+            return False
+        return not (NEW_ACCOUNT.match(label) and texts and not filled and any(LOG_IN.match(b) for b in buttons))
+
+    def _keep_code(self, res: Result) -> None:
+        """Notes a one-time code the page shows, when the task says where to read one. Seen live: the planner went
+        back and forth between inbox and form without ever noting it. Two candidates: left to the planner."""
+        if not _code_source(self._goal):
+            return
+        codes = {v for e in self.elements.values() if e.role not in TEXT_ROLES
+                 for l in [e.label or ""] if re.search(r"\bcode\b", l, re.I) and not OTHER_CODE.search(l) and self._hide(l) == l
+                 for v in CODE_VALUE.findall(l)}
+        if len(codes) == 1 and not any(v in l for v in codes for l in res.log):
+            res.log.append(f'note "verification code {codes.pop()}"')
+
+    def _last_look(self, res: Result, view: str) -> str:
+        """The screen after the last action. "done" in the same reply as the action used to return the view from before it."""
+        seen, actions = getattr(self, "_looked", ("", -1))
+        if actions == res.actions:
+            return seen or view
+        try:
+            return self._look(res) if self.b._lease().holder == "agent" else view
+        except Exception:
+            return view
+
     def _look(self, res: Result) -> str:
+        view = self._look_now(res)
+        self._looked = (view, res.actions)
+        return view
+
+    def _look_now(self, res: Result) -> str:
         while True:
             try:
                 view = self.observe()
@@ -1751,6 +2185,7 @@ class Lane:
     def _run(self, goal: str, confirmed: str, res: Result, t_start: float) -> Result:
         view = self._look(res)
         while res.turns < self.max_turns and res.status == "running":
+            self._keep_code(res)
             if time.monotonic() - t_start - self.b.paused_s > self.budget_s:
                 res.status = "timeout"
                 break
@@ -1794,8 +2229,7 @@ class Lane:
                     got[0] += len(d.strip())
                     buf[0] += d
                     # the model sometimes glues two commands: `search 16 "Hermes Agent"key return` -> split them
-                    buf[0] = GLUED.sub('"\n', buf[0])
-                    buf[0] = GLUED_KEY.sub("\n", buf[0])
+                    buf[0] = _unglue(buf[0])
                     while "\n" in buf[0] and not cut.is_set():
                         line, buf[0] = buf[0].split("\n", 1)
                         handle(line)
@@ -1859,5 +2293,5 @@ class Lane:
             res.status = "timeout"
         res.total_s = round(time.monotonic() - t_start, 2)
         res.model_s = round(res.model_s, 2)
-        res.final_view = view[:3000]
+        res.final_view = self._last_look(res, view)[:3000]
         return res

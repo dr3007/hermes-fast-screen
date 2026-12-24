@@ -367,6 +367,25 @@ def _():
     assert L.GLUED.sub('"\n', 'search 16 "Hermes Agent"key return') == 'search 16 "Hermes Agent"\nkey return'
     assert L.GLUED.sub('"\n', 'ask "click Delete on Old notes"') == 'ask "click Delete on Old notes"'
     assert L.GLUED.sub('"\n', 'note "open the 2M video next"') == 'note "open the 2M video next"'
+    # seen live 16 times: "click 9type 19 ..." was rejected as a whole; in one run the code was then never typed
+    cut = L._unglue
+    assert cut('click 9type 19 "754839"') == 'click 9\ntype 19 "754839"' and cut("click 11wait") == "click 11\nwait"
+    assert cut('wait\nclick 11find "code"') == 'wait\nclick 11\nfind "code"'
+    for t in ('ask "click 9type 19"', 'type 9 "click 3wait"', 'note "click 3wait"', "click 9", "click 19 [Next]", 'type 18 "9type"'):
+        assert cut(t) == t, t
+
+
+@case("run_steps: a later step knows what the steps before it entered, and nothing of it is left for the next task")
+def _():
+    ln = L.Lane(FakeBackend([E(1, "AXTextField", "Email")]), pid=1, window_id=1, verify=None)
+    ln._split = lambda g: ["Enter the email a@example.org.", "Report the title of the page."]
+    seen = []
+    def run(goal, confirmed="", **kw):
+        seen.append(list(ln._before))
+        return L.Result(status="done", answer="ok", actions=1, log=['type 1 "a@example.org" [Email]  -> ok'])
+    ln.run = run
+    ln.run_steps("Enter the email a@example.org. Then report the title of the page.")
+    assert seen[0] == [] and any("a@example.org" in l and "-> ok" in l for l in seen[1]) and ln._before == [], seen
 
 
 @case("'tick the newsletter box' authorizes ensure on 'Subscribe to newsletter'; Like stays gated")
@@ -385,6 +404,47 @@ def _():
     assert res.status == "needs_confirmation" and res.confirm_action == "click Delete Old notes", res.confirm_action
     res2 = L.Result()
     assert ln.run_line('ask "click Delete Old notes" and wait.', res2, "click Delete Old notes") == "skip"
+
+
+@case("done with nothing done: refused when the check gives no answer, for action goals only; the reason is said")
+def _():
+    goal = "Replace all the text in the composer with exactly: Tip. Do NOT press Post. Add nothing else."
+    for g, verdict, want in ((goal, None, "partial"), (goal, 0.95, "done"), ("Tell me the title of the page", None, "done")):
+        b = FakeBackend(ELS)
+        ln = L.Lane(b, pid=1, window_id=1, verify=lambda s: verdict)
+        old, L.stream_chat = L.stream_chat, lambda msgs, *, on_text, **kw: (on_text('done "Tip."\n'), {"text": "", "ttft": 0, "total": 0, "usage": {}})[1]
+        try:
+            res = ln.run(g)
+        finally:
+            L.stream_chat = old
+        assert res.status == want and res.actions == 0, (g, verdict, res.status, res.log)
+        assert want == "done" or "nothing was done" in res.answer, res.answer
+
+
+@case("done-check: the second model answers when the first cannot; a used-up plan is not asked again for ten minutes; both gone = no answer")
+def _():
+    v = L._verify
+    first, second, until = v._decision, v._second_opinion, v._first_off_until
+    asked = []
+    try:
+        v._second_opinion = lambda s: asked.append("second") or 0.02
+        v._decision = lambda s, t: asked.append("first") or 0.9
+        assert v.done_probability("x") == 0.9 and asked == ["first"], asked
+        def limit(s, t):
+            asked.append("first"); raise v.urllib.error.HTTPError("u", 429, "limit", {}, None)
+        v._decision, asked[:] = limit, []
+        assert v.done_probability("x") == 0.02 and v.done_probability("x") == 0.02 and asked == ["first", "second", "second"], asked
+        v._first_off_until = 0.0
+        def slow(s, t):
+            asked.append("first"); raise TimeoutError
+        v._decision, asked[:] = slow, []
+        assert v.done_probability("x") == 0.02 and v.done_probability("x") == 0.02 and asked.count("first") == 2, asked
+        v._second_opinion = lambda s: None
+        assert v.done_probability("x") is None
+        for text, p in (("yes", 0.95), ("No.", 0.02), ("NO - the old draft is there", 0.02), ("maybe", None), ("", None)):
+            assert v._yes_no(text) == p, text
+    finally:
+        v._decision, v._second_opinion, v._first_off_until = first, second, until
 
 
 @case("done-check veto: after an action, a 'not done' screen verdict rejects done (max 2), fail-open on None")
@@ -1035,6 +1095,399 @@ def _():
     res = L.Result()
     ln.run_line("password 4", res, "")
     assert "FAILED" in res.log[-1] and "only saved passwords" in res.log[-1] and 1 not in clicks, (res.log, clicks)
+
+
+SIGNUP = ("Sign up on the Sign up page with email a@example.org (the verification code is in the Inbox page), birthday May 5 1970. "
+          "Stop at the password field.")
+FILLED = ['type 18 "a@example.org" [Email]  -> ok: typed; read back the same (view changed)', "click 19 [Next]  -> ok (view changed)",
+          'select 17 "May" [Month]  -> ok: selected \'May\' (view changed)', 'select 18 "5" [Day]  -> ok: selected \'5\' (view changed)',
+          'select 19 "1970" [Year]  -> ok: selected \'1970\' (view changed)']
+
+
+@case("code source: only a task that says where a code can be read counts")
+def _():
+    for g in (SIGNUP, "Log in; get the code from the Mail tab and enter it", "Verify my email. The code was sent to the Inbox page"):
+        assert L._code_source(g), g
+    for g in ("Enter the code in the box", "Apply the promo code from the banner", "The postal code is in the address field", "Sign up",
+              "Get the zip code from the letter", "Open the code in the editor", "", None):
+        assert not L._code_source(g), g
+
+
+@case("ask: a code the task says where to find needs no approval (pushed back twice); risky asks and other tasks still ask")
+def _():
+    ln = mk()[1]
+    ln._goal, res = SIGNUP, L.Result()
+    for _ in range(2):
+        assert ln.run_line('ask "enter the verification code for a@example.org to continue"', res, "") == "changed", res.log
+        assert res.status == "running" and "Inbox page" in res.log[-1], res.log
+    assert ln.run_line('ask "enter the verification code"', res, "") == "stop" and res.status == "needs_confirmation"
+    for goal, a in ((SIGNUP, "enter your password in the Password field"), (SIGNUP, "send the verification code to Omar"),
+                    (SIGNUP, "delete the message with the code"), (SIGNUP, "pay with the security code"),
+                    ("Sign up", "enter the verification code"), (SIGNUP, "click Delete Old notes")):
+        ln, r = mk()[1], L.Result()
+        ln._goal = goal
+        assert ln.run_line(f'ask "{a}"', r, "") == "stop" and r.status == "needs_confirmation" and r.confirm_action == a, (a, r.log)
+
+
+def _planned(els, plans, goal):
+    b = FakeBackend(els)
+    ln = L.Lane(b, pid=1, window_id=1, verify=None)
+    seen = []
+    def fake(msgs, *, on_text, **kw):
+        seen.append(msgs[1]["content"])
+        t = plans[min(len(seen), len(plans)) - 1]
+        on_text(t + "\n")
+        return {"text": t, "ttft": 0.1, "total": 0.1, "usage": {}}
+    old, L.stream_chat = L.stream_chat, fake
+    try:
+        return b, ln, ln.run(goal), seen
+    finally:
+        L.stream_chat = old
+
+
+@case("a code shown on a page is noted by code when the task says where it is; never two candidates, other numbers or other tasks")
+def _():
+    text = lambda *t: [E(i, "AXStaticText", x) for i, x in enumerate(t, 1)] + [E(20, "AXButton", "Go"), E(21, "AXTextField", "Name")]
+    for page, goal, want in ((text("226776 is your verification code."), SIGNUP, "226776"), (text("Your code: 226-776"), SIGNUP, "226-776"),
+                             (text("226776 is your code", "Your code 118822"), SIGNUP, None), (text("Order 226776"), SIGNUP, None),
+                             (text("Promo code 5512"), SIGNUP, None), (text("226776 is your verification code."), "Sign up", None)):
+        b, ln, res, seen = _planned(page, ['wait', 'fail "x"'], goal)
+        notes = [l for l in res.log if l.startswith("note ")]
+        assert (len(notes) == 1 and want in notes[0]) if want else not notes, (goal, notes)
+        assert not want or want in seen[0].split("ELEMENTS:")[0], "the planner sees the note at once"
+
+
+@case("done: a noted code that was never typed is pushed back when the task needs it; reading a code is done at once")
+def _():
+    ln = mk()[1]
+    ln._goal, res = SIGNUP, L.Result()
+    res.log, res.actions = ['note "verification code 226776"', "click 11 [Inbox]  -> ok (view changed)"], 1
+    assert ln.run_line('done "226776"', res, "") == "changed" and "226776" in res.log[-1] and res.status == "running", res.log
+    res.log += ['type 4 "226776" [Verification code]  -> ok: typed; read back the same'] + FILLED      # its other values are in, too
+    assert ln.run_line('done "ok"', res, "") == "stop" and res.status == "done", res.log
+    ln, res = mk()[1], L.Result()
+    ln._goal = "Find the verification code in the Inbox page and tell me what it is"
+    res.log, res.actions = ['note "verification code 226776"'], 1
+    assert ln.run_line('done "226776"', res, "") == "stop" and res.status == "done", res.log
+
+
+@case("a step that lost the place of the code gets it back from the full task")
+def _():
+    b, ln = mk()
+    seen = []
+    def fake(msgs, *, on_text, **kw):
+        seen.append(msgs[1]["content"]); on_text('ask "delete x"\n')
+        return {"text": "", "ttft": 0.1, "total": 0.1, "usage": {}}
+    old, L.stream_chat = L.stream_chat, fake
+    try:
+        ln.run("TASK: enter the email, then continue to verification", auth_goal=SIGNUP)
+        ln.run("TASK: click Move", auth_goal="Click Move")
+    finally:
+        L.stream_chat = old
+    assert "verification code is in the Inbox page" in seen[0] and "code" not in seen[1].split("LOG:")[0], seen
+
+
+@case("final view: read after the last action, also when done comes in the same reply; no extra read without an action")
+def _():
+    b = FakeBackend(ELS, change_on_click=True)
+    ln = L.Lane(b, pid=1, window_id=1, verify=None)
+    ln.settle = lambda before, max_s=0: (before, False)      # the plan goes on in the same reply
+    old, L.stream_chat = L.stream_chat, lambda msgs, *, on_text, **kw: (on_text('click 1\ndone "ok"\n'), {"text": "", "ttft": 0, "total": 0, "usage": {}})[1]
+    try:
+        res = ln.run("click Move")
+        assert res.status == "done" and "gen1" in res.final_view, (res.status, res.final_view)
+        real, n = ln._look, []
+        ln._look = lambda r: (n.append(1), real(r))[1]
+        L.stream_chat = lambda msgs, *, on_text, **kw: (on_text('ask "delete x"\n'), {"text": "", "ttft": 0, "total": 0, "usage": {}})[1]
+        ln.run("delete x")
+        assert len(n) == 1, n
+    finally:
+        L.stream_chat = old
+
+
+ENTERED = ['type 19 "243412" [Verification code]  -> ok: typed; read back the same (view changed)', "click 20 [Next]  -> ok (view changed)",
+           'select 17 "May" [Month]  -> ok: selected \'May\' (read back: \'May\') (view changed)']
+
+
+@case("a code that was entered and accepted: a later step that only fetches it again is left out; every other step runs")
+def _():
+    again = "Open the Inbox page and get the verification code, then return to the sign-up page and enter it."
+    assert L._code_step_done(again, SIGNUP, ENTERED) and L._code_step_done("Find the verification code on the Inbox page and enter it.", SIGNUP, ENTERED)
+    for step, goal, log in ((again, SIGNUP, ENTERED[:2]), (again, SIGNUP, []), (again, "Sign up", ENTERED),
+                            (again, SIGNUP, [ENTERED[0].replace("-> ok", "-> FAILED")] + ENTERED[1:]),
+                            (again, SIGNUP, ENTERED + ENTERED[:1]),
+                            (again, SIGNUP, [ENTERED[0].replace("Verification code", "Promo code")] + ENTERED[1:]),
+                            ("Get the verification code from the Inbox page and enter it, then delete the message.", SIGNUP, ENTERED),
+                            ("Get the verification code from the Inbox page, enter it and choose the birthday.", SIGNUP, ENTERED),
+                            ("Get the verification code from the Inbox page and continue to the password field.", SIGNUP, ENTERED),
+                            ("Get the second verification code from the Inbox page and enter it.", SIGNUP, ENTERED),
+                            ("Open the Inbox page and report the verification code.", SIGNUP, ENTERED),
+                            ("Open the Inbox page.", SIGNUP, ENTERED), ("Enter the promo code.", SIGNUP, ENTERED)):
+        assert not L._code_step_done(step, goal, log), (step, goal, log)
+
+
+@case("a code step is left out only when every word of it is understood and the code was surely accepted")
+def _():
+    get = "Get the verification code from the Inbox page"
+    for step in (get + " and enter it.", "Find the verification code in the Inbox page and enter it on the Sign up page.", get + ", go back to the sign-up page, enter it and submit it.",
+                 "Open the Inbox page and retrieve the verification code.", "Enter the verification code from the Inbox page.", "Enter the verification code."):
+        assert L._code_step_done(step, SIGNUP, ENTERED), step
+    for step in (get + " and enter it after choosing the country.", get + " and enter it plus fill in the phone number.", get + ", enter it or wait for the SMS.",
+                 get + " and enter it on the Profile page.", get + " and enter it while the timer runs.", get + " before filling the name.",
+                 "Get the verification code from the Messages app and enter it.", "Get the verification code from the Inbox page of Omar and enter it.",
+                 "Open the Settings page and enter the verification code.", get + ", return to the Settings page and enter it.", get + " 2 and enter it.",
+                 get + " and enter it to delete the account.", get + " and archive the mail."):
+        assert not L._code_step_done(step, SIGNUP, ENTERED), step
+    step = get + " and enter it."
+    two = SIGNUP + " Confirm again: the login code is in the Messages app."
+    assert not L._code_step_done(step, two, ENTERED), "two sources"
+    back = ['type 18 "a@example.org" [Email]  -> ok: typed'] + ENTERED[:2] + ['type 18 "a@example.org" [Email]  -> ok: typed']
+    assert not L._code_step_done(step, SIGNUP, back), "the form went back to an earlier field"
+    assert not L._code_step_done(step, SIGNUP, ENTERED, [E(3, "AXTextField", "Verification code")]), "the page still asks for the code"
+    assert L._code_step_done(step, SIGNUP, ENTERED, [E(3, "AXTextField", "Full name"), E(4, "AXStaticText", "Verification code")])
+    card = [ENTERED[0].replace("Verification code", "Security code")] + ENTERED[1:]
+    assert not L._code_step_done(step, SIGNUP, card), "a card's security code is not the one-time code"
+
+
+@case("stop at the password: no button that sends the form and no Return once the password field shows; the user's own yes still counts")
+def _():
+    page = [E(1, "AXTextField", "Full name"), E(2, "AXSecureTextField", "Password"), E(3, "AXButton", "Continue"), E(4, "AXButton", "Create account"),
+            E(5, "AXLink", "Inbox"), E(6, "AXButton", "Show password"), E(7, "AXButton", "التالي")]
+    def go(line, goal=SIGNUP, els=page, confirmed="", vals={(1, "AXTextField", "Email"): ""}, log=()):
+        b = FakeBackend(els)
+        ln = L.Lane(b, pid=1, window_id=1, verify=None)
+        ln._values = lambda: {**vals, (8, "AXTextField", "Smart search field"): "example.org"} if vals is not None else {}
+        ln.observe(); ln._goal = ln._cur_goal = goal
+        r = L.Result(log=list(log)); out = ln.run_line(line, r, confirmed)
+        return out, r, [c for c in b.calls if c[0] in ("click", "key")]
+    for g in (SIGNUP, "Sign up and stop before the password", "Register, stop when it asks for a password", "سجل حسابا وتوقف عند كلمة المرور"):
+        for line in ("click 3 [Continue]", "click 4 [Create account]", "click 7 [التالي]", "key return", "key enter", "key cmd+return"):
+            out, r, calls = go(line, g)
+            assert out == "changed" and not calls and "stop at the password" in r.log[-1] and r.status == "running", (g, line, out, r.log, calls)
+        out, r, calls = go('ask "click Continue"', g)
+        assert out == "changed" and r.status == "running", (g, r.log)
+    for line in ("click 5 [Inbox]", "click 6 [Show password]"):
+        assert "stop at the password" not in " ".join(go(line)[1].log), line
+    login = lambda v: [E(1, "AXTextField", "Email"), E(8, "AXTextField", "Smart search field"), E(2, "AXSecureTextField", "Password"), E(3, "AXButton", "Log in"), E(4, "AXButton", "Create new account"), E(5, "AXButton", "Accept all cookies")]
+    for line in ("click 4 [Create new account]", "click 5 [Accept all cookies]", 'ask "click Create new account"'):
+        assert "stop at the password" not in " ".join(go(line, SIGNUP, login(""))[1].log), "the way into the sign-up from a login page stays open"
+    full = {(1, "AXTextField", "Email"): "a@example.org"}
+    for kw in ({"vals": full}, {"vals": None}, {"log": ['type 1 "a@example.org" [Email]  -> ok: typed']}):
+        assert "stop at the password" in go("click 4 [Create new account]", SIGNUP, login(""), **kw)[1].log[-1], kw
+    for line in ("click 3 [Log in]", "key return"):
+        assert "stop at the password" in go(line, SIGNUP, login(""))[1].log[-1], line
+    only = [E(2, "AXSecureTextField", "Password"), E(4, "AXButton", "Create account"), E(5, "AXButton", "Agree & Join")]
+    for line in ("click 4 [Create account]", "click 5 [Agree & Join]"):
+        assert "stop at the password" in go(line, SIGNUP, only)[1].log[-1], line
+    other = [e for e in page if e.index != 2]
+    for g, els in ((SIGNUP, other), ("Sign up with email a@example.org", page), ("Reset the password and stop at the Inbox page", page)):
+        assert "stop at the password" not in " ".join(go("click 3 [Continue]", g, els)[1].log), g
+    assert "stop at the password" not in " ".join(go("click 3 [Continue]", confirmed="click Continue")[1].log)
+
+
+@case("stop at the password: only the user's own plain stop counts, not a negated one, another place, or a password the task gives")
+def _():
+    for g in (SIGNUP, "Sign up and stop before the password", "Register, stop when it asks for a password", "Stop when asked to enter a password",
+              "Stop on the page that asks for a password", "Stop at the screen with the password field", "Stop when a password is required",
+              "Stop before the password is submitted", "Finish at the password page", "Don't stop at the email page, stop at the password field",
+              "Fill in the form, stopping at the password field", "سجل حسابا وتوقف عند كلمة المرور", "أريدك أن تتوقف قبل كلمة السر"):
+        assert L._stops_at_password(g), g
+    for g in ("", None, "Log in to my account fully, do not stop at the password.", "Log in, don't pause at the password field.", "Log in, don\u2019t stop at the password",
+              "Log in without stopping at the password", "Never stop at the password page", "You should not just stop at the password page",
+              "سجل الدخول كاملا ولا تتوقف عند كلمة المرور", "سجل الدخول بدون التوقف عند كلمة المرور", "Stop at the payment page, not the password.",
+              "Stop at the payment page not the password page", "Log in and stop at the inbox, my password is Xk2-secret", "Log in and stop at the inbox with password Xk2-secret",
+              "Log in and stop at the inbox using the password Xk2-secret", "Finish the sign up on example.org with password Xk2-secret",
+              "Finish signing up and when it asks for the password use Xk2-secret", "Stop when the password is saved", "Stop once the password has been changed",
+              "Stop at the page after the password", "Reset the password and stop at the Inbox page"):
+        assert not L._stops_at_password(g), g
+
+
+@case("stop at the password: links and other labels that send the form are held too; fields, pickers, pages and the way in stay open")
+def _():
+    def go(line, extra, goal=SIGNUP, value="a@example.org", login=None):
+        els = [E(1, "AXTextField", "Email"), E(8, "AXTextField", "Smart search field"), E(2, "AXSecureTextField", "Password")] + extra + ([E(9, login, "Log in")] if login else [])
+        b = FakeBackend(els); ln = L.Lane(b, pid=1, window_id=1, verify=None)
+        ln._values = lambda: {(1, "AXTextField", "Email"): value, (8, "AXTextField", "Smart search field"): "example.org"}
+        ln.observe(); ln._goal = ln._cur_goal = goal
+        r = L.Result(); ln.run_line(line, r, "")
+        return "stop at the password" in " ".join(r.log)
+    for role, label in (("AXLink", "Continue"), ("AXLink", "Next →"), ("AXLink", "Log in"), ("AXLink", "Sign up"), ("AXButton", "Save"), ("AXButton", "Save changes"),
+                        ("AXButton", "Save and continue"), ("AXButton", "Update"), ("AXButton", "Apply"), ("AXButton", "OK"), ("AXButton", "Done"),
+                        ("AXButton", "Set password"), ("AXLink", "التالي")):
+        assert go(f"click 3 [{label}]", [E(3, role, label)]), (role, label)
+    for role, label in (("AXLink", "Continue shopping"), ("AXLink", "Next article"), ("AXLink", "Inbox"), ("AXLink", "Terms"), ("AXButton", "Next month"),
+                        ("AXTextField", "Confirm email"), ("AXSecureTextField", "Confirm password"), ("AXCheckBox", "Sign up for the newsletter"),
+                        ("AXRadioButton", "Join as a student"), ("AXPopUpButton", "Next of kin"), ("AXButton", "Apply promo code"), ("AXButton", "Show password")):
+        assert not go(f"click 3 [{label}]", [E(3, role, label)]), (role, label)
+    for label in ("OK", "Done"):
+        assert not go(f"click 3 [{label}]", [E(3, "AXButton", label), E(4, "AXButton", "Continue")]), "a date picker's button next to the real one"
+    for login in ("AXButton", "AXLink"):
+        assert not go("click 3 [Create account]", [E(3, "AXButton", "Create account")], value="", login=login), login
+        assert go("click 3 [Create account]", [E(3, "AXButton", "Create account")], login=login), login
+    assert not go("click 3 [Sign up]", [E(3, "AXLink", "Sign up")], value="")
+    assert go("key space", []) and go('search 1 "a@example.org"', []) and not go('search 8 "example.org"', []) and not go("key tab", [])
+    assert not go("click 9 [Log in]", [], "Log in to my account fully, do not stop at the password.", login="AXButton")
+
+
+@case("stop at the password: an ask for the password ends as done only when the values are in and the check agrees; else it reaches the user at once")
+def _():
+    page = [E(1, "AXTextField", "Full name"), E(2, "AXSecureTextField", "Password"), E(3, "AXButton", "Continue")]
+    def go(ask="enter a password for the account", goal=SIGNUP, els=page, pr=0.95, log=FILLED, actions=5, confirmed="", step="", bad=None, before=()):
+        seen = []
+        b = FakeBackend(els)
+        ln = L.Lane(b, pid=1, window_id=1, verify=(lambda s: seen.append(s) or pr) if pr != "off" else None)
+        ln.observe(); ln._goal, ln._cur_goal, ln._step = goal, "TASK: " + step if step else goal, step
+        ln._bad_fields, ln._cur_confirmed, ln._before = bad or {}, confirmed, list(before)
+        r = L.Result(log=list(log), actions=actions)
+        out = ln.run_line(f'ask "{ask}"', r, confirmed)
+        assert not [c for c in b.calls if c[0] in ("click", "key", "type")], b.calls
+        return out, r, seen
+    out, r, seen = go()
+    assert out == "stop" and r.status == "done" and "password" in r.answer and len(seen) == 1, (r.status, r.log)
+    assert "stop at the password field" in seen[0] and "a@example.org" in seen[0] and "ELEMENTS" in seen[0], seen
+    out, r, seen = go(step="Enter email a@example.org and birthday May 5 1970, then continue.")
+    assert r.status == "done" and f"GOAL: {SIGNUP}" in seen[0], (r.log, seen)      # all values are in: judged by the whole task
+    # wordings of the planner in recorded sign-ups
+    for ask in ("enter password", "enter your password in the Password field", "enter a password in the Password field (required to finish account setup)",
+                "enter a password for the account; the page requires it to continue", "enter the password requested by the signup form",
+                "enter a password to finish setting up the account", "enter a password to continue sign-up"):
+        assert go(ask=ask)[1].status == "done", ask
+    # a later step: what the steps before it entered counts
+    out, r, seen = go(step="Stop at the password field and report what the next screen asks for.", log=[], before=FILLED, actions=0)
+    assert r.status == "done" and f"GOAL: {SIGNUP}" in seen[0] and "a@example.org" in seen[0], (r.log, seen)
+    # a one-time code that was used is not shown to the check
+    code = ['note "verification code 226776"', 'type 19 "226776" [Verification code]  -> ok: typed; read back the same (view changed)']
+    out, r, seen = go(log=FILLED[:2] + code + FILLED[2:])
+    assert r.status == "done" and "226776" not in seen[0] and "[Verification code]" in seen[0], seen
+    login = [E(1, "AXTextField", "Email"), E(2, "AXSecureTextField", "Password"), E(3, "AXButton", "Log in"), E(4, "AXLink", "Sign up")]
+    for kw in ({"step": "Enter email a@example.org.", "log": FILLED[:1]}, {"els": login}, {"ask": "enter your password and your full name"},
+               {"ask": "enter a password and the code from the email"}, {"ask": "enter your current password"}, {"ask": "enter your password to log in"},
+               {"ask": "enter your password to sign in again"}, {"ask": "enter a password and accept the terms"},
+               {"goal": "Sign up with my name and stop at the password field."},
+               {"goal": "\u0623\u0646\u0634\u0626 \u062d\u0633\u0627\u0628\u0627 \u0628\u0627\u0644\u0628\u0631\u064a\u062f a@example.org \u0648\u062a\u0648\u0642\u0641 \u0639\u0646\u062f \u0643\u0644\u0645\u0629 \u0627\u0644\u0645\u0631\u0648\u0631"}):
+        out, r, seen = go(**kw)
+        assert r.status == "needs_confirmation" and not seen, (kw, r.status, r.log)
+    for kw in ({"pr": 0.02}, {"pr": 0.4}, {"pr": None}, {"pr": "off"}, {"log": FILLED[1:]}, {"log": FILLED[:-1]}, {"log": [], "actions": 0},
+               {"bad": {1: "old text"}}, {"log": FILLED + ['note "verification code 226776"']}, {"els": page[:1]},
+               {"goal": "Sign up with email a@example.org, birthday May 5 1970"}, {"goal": SIGNUP.replace("Stop at", "Do not stop at")},
+               {"ask": "reset the password"}, {"ask": "delete the saved password"}, {"ask": "accept the terms"},
+               {"ask": "enter a password and pay"}):
+        out, r, seen = go(**kw)
+        assert out == "stop" and r.status == "needs_confirmation" and "not needed" not in " ".join(r.log), (kw, r.status, r.log)
+
+
+@case("stop at the password: the done-check is told where the user's task stops and sees the whole log of the run; other tasks as before")
+def _():
+    page = [E(1, "AXTextField", "Full name"), E(2, "AXSecureTextField", "Password"), E(3, "AXButton", "Continue")]
+    long = FILLED + [f"wait {i}  -> ok" for i in range(20)]
+    for goal, els, stop in ((SIGNUP, page, True), (SIGNUP, page[:1], False), ("Sign up with email a@example.org", page, False)):
+        seen = []
+        ln = L.Lane(FakeBackend(els), pid=1, window_id=1, verify=lambda s: seen.append(s) or 0.95)
+        ln.observe(); ln._goal, ln._cur_goal, ln._cur_confirmed = goal, "TASK: Enter the email and the birthday.", ""
+        r = L.Result(log=list(long), actions=5); ln.run_line('done "The page asks for a password"', r, "")
+        assert r.status == "done" and len(seen) == 1, (goal, r.log)
+        assert ("stop at the password field" in seen[0]) == stop and ("a@example.org" in seen[0]) == stop, (goal, seen[0][:300])
+
+
+@case("run_steps: once the task stopped at the password with all done, a step with only that stop in it is left out; any other work runs")
+def _():
+    page = [E(1, "AXTextField", "Full name"), E(2, "AXSecureTextField", "Password"), E(3, "AXButton", "Continue")]
+    code = ['note "verification code 226776"', 'type 19 "226776" [Verification code]  -> ok: typed; read back the same (view changed)']
+    def go(step2, ok=True, els=page, goal=SIGNUP):
+        ln = L.Lane(FakeBackend(els), pid=1, window_id=1, verify=lambda s: 0.95); ln.observe()
+        ln._split = lambda g: ["Enter the values.", step2]
+        ran = []
+        def run(sub, confirmed="", **kw):
+            ran.append(sub); ln._stop_ok = ok
+            return L.Result(status="done", answer="Stopped at the password field.", actions=5, log=FILLED[:2] + code + FILLED[2:])
+        ln.run = run; r = ln.run_steps(goal)
+        return len(ran), r
+    left_out = ("Stop at the password field without typing a password, and report what the next screen asks for.",
+                "Enter the verification code, continue to the password field, and report what the next screen asks for without typing a password.",
+                "Stop at the password field.", "Stop at the password field; do not type a password.")
+    for s in left_out:
+        n, r = go(s)
+        assert n == 1 and r.status == "done" and "left out" in " ".join(r.log), (s, r.log)
+        assert go(s, ok=False)[0] == 2 and go(s, els=page[:1])[0] == 2, s
+    for s in ("Tick the newsletter box and stop at the password field.", "Check the terms box, then stop at the password field.",
+              "Choose a plan and continue to the password field.", "Stop at the password field, and report the order number.",
+              "Enter the phone number, then stop at the password field.", "Enter the second code and stop at the password field.",
+              "Report the title of the page.", "Open the Shop page.", "Enter the code from the Messages app and stop at the password field.",
+              "Turn on two-step login and stop at the password field.", "Report what the next screen asks for and open the Shop page."):
+        assert go(s)[0] == 2, s
+
+
+@case("stop at the password: the stop is remembered only when the check agrees and every value is in")
+def _():
+    page = [E(1, "AXTextField", "Full name"), E(2, "AXSecureTextField", "Password"), E(3, "AXButton", "Continue")]
+    for line in ('ask "enter a password"', 'done "The next screen asks for a password"'):
+        for pr, log, want in ((0.95, FILLED, True), (0.3, FILLED, False), (0.02, FILLED, False), (0.95, FILLED[1:], False)):
+            ln = L.Lane(FakeBackend(page), pid=1, window_id=1, verify=lambda s: pr)
+            ln.observe(); ln._goal = ln._cur_goal = SIGNUP; ln._cur_confirmed = ""; ln._stop_ok = False
+            r = L.Result(log=list(log), actions=4); ln.run_line(line, r, "")
+            assert ln._stop_ok == want, (line, pr, r.log)
+            assert not want or line.startswith("done") or "Full name, Password" in r.answer, r.answer
+
+
+@case("stop at the password: done with a value of the task never entered is sent back once and names it; other pages and tasks are not")
+def _():
+    page = [E(1, "AXTextField", "Full name"), E(2, "AXSecureTextField", "Password"), E(3, "AXButton", "Continue")]
+    def lane(goal=SIGNUP, els=page, log=FILLED[1:], step="", before=()):
+        ln = L.Lane(FakeBackend(els), pid=1, window_id=1, verify=lambda s: 0.95)
+        ln.observe(); ln._goal, ln._cur_goal, ln._cur_confirmed, ln._step, ln._before = goal, goal, "", step, list(before)
+        r = L.Result(log=list(log), actions=4); ln.run_line('done "ok"', r, ""); return ln, r
+    ln, r = lane()
+    assert r.status == "running" and "a@example.org" in r.log[-1] and "1970" not in r.log[-1], r.log
+    ln.run_line('done "ok"', r, "")
+    assert r.status == "done", r.log
+    for kw in ({"log": FILLED}, {"els": page[:1]}, {"goal": "Sign up with email a@example.org"}, {"before": FILLED[:1]},
+               {"step": "Choose the birthday May 5 1970."}):
+        assert lane(**kw)[1].status == "done", kw
+
+
+@case("stop at the password: a password box that the browser shows as a plain text field counts; the password command is refused")
+def _():
+    page = [E(1, "AXTextField", "Full name"), E(2, "AXTextField", "Password"), E(3, "AXButton", "Continue")]
+    b = FakeBackend(page); ln = L.Lane(b, pid=1, window_id=1, verify=None); ln.observe(); ln._goal = ln._cur_goal = SIGNUP
+    r = L.Result(); ln.run_line("click 3 [Continue]", r, "")
+    assert "stop at the password" in r.log[-1] and not [c for c in b.calls if c[0] == "click"], r.log
+    code = [E(1, "AXTextField", "Passcode"), E(3, "AXButton", "Continue")]     # the page before it: a one-time passcode is not the stop
+    b2 = FakeBackend(code); l2 = L.Lane(b2, pid=1, window_id=1, verify=None); l2.observe(); l2._goal = l2._cur_goal = SIGNUP
+    r2 = L.Result(); l2.run_line("click 3 [Continue]", r2, "")
+    assert "stop at the password" not in " ".join(r2.log), r2.log
+    ln._goal = ln._cur_goal = "Register, stop when it asks for a password"
+    ln.strong_password = lambda n: (_ for _ in ()).throw(AssertionError("password filled"))
+    assert ln.run_line("password 2", r, "") == "changed" and "not run" in r.log[-1], r.log
+
+
+@case("run_steps: leaves out the repeated code step and says so; a step that still has the code in it is told it was entered")
+def _():
+    for second, runs in (("Open the Inbox page and get the verification code, then return and enter it.", 2),
+                         ("Enter the verification code and choose the birthday.", 3)):
+        b, ln = mk()
+        ln._split = lambda g: ["Enter the email.", second, "Report the title of the page."]
+        seen = []
+        def run(sub, confirmed="", **kw):
+            seen.append(sub)
+            return L.Result(status="done", actions=1, log=list(ENTERED) if len(seen) == 1 else [], answer="")
+        ln.run = run
+        old, L.stream_chat = L.stream_chat, lambda *a, **k: {"text": "ok"}
+        try:
+            res = ln.run_steps(SIGNUP)
+        finally:
+            L.stream_chat = old
+        assert len(seen) == runs and res.status == "done", (second, seen, res.log)
+        assert (runs == 3) == ("already entered" in seen[1]) and "243412" not in "".join(seen), seen
+        assert (runs == 2) == any("left out" in l for l in res.log), res.log
+
+
+@case("code source: a code on a card, in a box or a field is not a page to read it from; a real source next to it still counts")
+def _():
+    assert L._code_source("Log in; the security code is in the Inbox page"), "some sites call the mailed code that"
+    for g in ("Take the code from the back of the card and enter it", "Get the security code from the card", "Read the instructions: enter the code in the box",
+              "Find the CVV code on my card", "Get the tracking code from the Orders page"):
+        assert not L._code_source(g), g
+    assert "Inbox" in L._code_source("Use the promo code from the banner; the verification code is in the Inbox page")
 
 
 @case("fail: a noted code that was never typed is pushed back once ('go type it'); then fail is allowed")
