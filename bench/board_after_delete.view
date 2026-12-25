@@ -1,0 +1,42 @@
+WINDOW: "Iris Test Browser — Board"
+[2] StaticText "Fixture" =Fixture
+[3] Link "Shop"
+[4] StaticText "Shop" =Shop
+[5] Link "Contact"
+[6] StaticText "Contact" =Contact
+[7] Link "Board"
+[8] StaticText "Board" =Board
+[9] Link "Sign up"
+[10] StaticText "Sign up" =Sign up
+[11] Link "Inbox"
+[12] StaticText "Inbox" =Inbox
+[13] Link "Compose"
+[14] StaticText "Compose" =Compose
+[15] Heading "Team board" =2
+[16] StaticText "Team board" =Team board
+[17] Heading "To do" =3
+[18] StaticText "To do" =To do
+[19] StaticText "Renew domain" =Renew domain
+[20] PopUpButton "Move Renew domain to" =To do
+[21] Button "Move"
+[22] Button "Delete Renew domain"
+[23] StaticText "Check backup logs" =Check backup logs
+[24] PopUpButton "Move Check backup logs to" =To do
+[25] Button "Move"
+[26] Button "Delete Check backup logs"
+[27] Heading "In progress" =3
+[28] StaticText "In progress" =In progress
+[29] StaticText "Update Bot Screen docs" =Update Bot Screen docs
+[30] PopUpButton "Move Update Bot Screen docs to" =In progress
+[31] Button "Move"
+[32] Button "Delete Update Bot Screen docs"
+[33] StaticText "Clean Kanban board" =Clean Kanban board
+[34] PopUpButton "Move Clean Kanban board to" =In progress
+[35] Button "Move"
+[36] Button "Delete Clean Kanban board"
+[37] StaticText "Fix red health card" =Fix red health card
+[38] PopUpButton "Move Fix red health card to" =In progress
+[39] Button "Move"
+[40] Button "Delete Fix red health card"
+[41] Heading "Done" =3
+[42] StaticText "Done" =Done

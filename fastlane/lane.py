@@ -234,6 +234,59 @@ and account sign up signup continue proceed finish complete setting setup on thi
 NOT_BUTTONS = {"AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXHeading"}
 NEW_ACCOUNT = re.compile(r"(?:create|sign ?-?up|register|join|get started)\b|(?:إنشاء|انشاء)", re.I)
 LOG_IN = re.compile(r"(?:log ?-?in|sign ?-?in)\b|(?:تسجيل الدخول|دخول)", re.I)
+DELETE_LABEL = re.compile(r"(?:delete|remove|erase|discard|trash|move to (?:trash|bin)|حذف|إزالة)\b(.*)$", re.I)
+CONFIRM_LABEL = re.compile(r"(?:ok|yes|confirm|continue|نعم|موافق|تأكيد)\b", re.I)
+DELETED_MESSAGE = re.compile(r"(?:undo|(?:(?:the )?(?:item|card|file|message|event|row|task) )?(?:was |has been )?(?:successfully )?(?:deleted|removed)"
+                             r"(?: successfully)?|moved to (?:the )?(?:trash|bin)|تراجع|تم الحذف(?: بنجاح)?)[.!]?", re.I)
+_ROW = re.compile(r'\[\d+\] (\w+) "(.*)"( =.*)?$')
+
+
+def _one_line(text: str) -> str:
+    """Page text must not be able to start a line of its own in the LOG."""
+    return re.sub(r"\s*[\r\n\v\f\x85\u2028\u2029]+\s*", " ", text)
+
+
+def _rows(view: str) -> list:
+    """[(role and value, label)] of a view in page order, without the numbers (they shift when an item goes)."""
+    out = []
+    for line in view.lower().split("\n"):
+        m = _ROW.match(line)
+        if m:
+            role, label, val = m.group(1), re.sub(r"\s+", " ", m.group(2)).strip(), m.group(3) or ""
+            out.append((role if val[2:].strip() == label else role + val, label))
+        else:
+            out.append(("", line))             # the window title, or the rest of a label with a line break
+    return out
+
+
+def _left_page(name: str, was: list, now: list) -> Optional[str]:
+    """The heading the item stood under ("" = none) if the page is the same one with only that item's block gone, else None.
+    Besides that only a "Deleted" message, an Undo button and counters one lower may differ: a new text can be an error, and
+    a page that changed in another way may just not show the item."""
+    known = set(was)
+    now = [r for r in now if r in known or not DELETED_MESSAGE.fullmatch(r[1].replace(name, "").strip(' "“”:'))]
+    if name in [l for _, l in now]:
+        return None
+    lower = lambda r: re.sub(r"\d+", lambda m: str(int(m.group()) - 1), " ".join(r), count=1)
+    same = lambda a, b: a == b or len(re.findall(r"\d+", " ".join(a))) == 1 and lower(a) == " ".join(b)
+    head = 0
+    while head < min(len(was), len(now)) and same(was[head], now[head]):
+        head += 1
+    # The rows around the block can be equal (each card has its own "Move"), so the block may start a few rows earlier.
+    size = len(was) - len(now)
+    if not 1 <= size <= 12:
+        return None
+    for start in range(head, max(-1, head - size), -1):
+        if all(same(a, b) for a, b in zip(was[start + size:], now[start:])):
+            block = was[start:start + size]
+            if name in [l for _, l in block]:
+                rows = sum(r.startswith(("row", "outlinerow", "cell")) for r, _ in block)
+                buttons = sum(bool(DELETE_LABEL.match(l)) for r, l in block if r.startswith("button"))
+                heads = [l for r, l in was[:start] if r.startswith("heading")]
+                return None if rows > 1 or buttons > 1 or any(r.startswith("heading") and l != name for r, l in block) else (heads or [""])[-1]
+    return None
+
+
 NEEDS_CODE = re.compile(r"\b(sign(?:ing)?[ -]?(?:up|in)|log(?:ging)?[ -]?in|register|verify|verification|enter|type|confirm)\b", re.I)
 CODE_VALUE = re.compile(r"(?<![\w.,-])(?:\d{4,8}|\d{3}[ -]\d{3})(?![\w-]|[.,]\d)")
 
@@ -493,6 +546,8 @@ class Lane:
         self.elements: dict = {}
         self._last_els: dict = {}
         self.view_hash = ""
+        self._gone, self._deleting, self._picked = set(), None, ""
+        self._view = self._last_view = ""
         self._goal = ""
         self._closes = 0
         self._submitted: set = set()
@@ -970,7 +1025,7 @@ class Lane:
         title = self._window_title()
         if title:                          # which page this is (seen live: inbox and sign-up pages mixed up)
             lines.insert(0, f"WINDOW: \"{self._hide(title)[:120]}\"")
-        view = "\n".join(lines)
+        view = self._view = "\n".join(lines)
         self.view_hash = hashlib.sha1(view.encode()).hexdigest()
         seen = getattr(self, "_seen_views", None)
         if seen is not None and (not seen or seen[-1][0] != self.view_hash):
@@ -1596,7 +1651,7 @@ class Lane:
             else:
                 time.sleep(0.4)                 # actions ran in this reply: let the page update land, read again
                 view = self._look(res)
-                log = "\n".join(res.log[-14:]) or "(nothing yet)"
+                log = "\n".join(map(_one_line, res.log[-14:])) or "(nothing yet)"
                 state = f"GOAL: {self._cur_goal}\nCONFIRMED: {self._cur_confirmed or '(none)'}\nLOG:\n{log}\n\nELEMENTS:\n{view}"
             pr = self.verify(state)
             self._stop_ok = pr is not None and pr >= 0.5 and self._at_the_stop(res)
@@ -1679,7 +1734,7 @@ class Lane:
             res.log.append(f"{line}  -> held for confirmation")
             return "stop"
         before = self.view_hash
-        self._last_els = dict(self.elements)
+        self._last_els, self._last_view = dict(self.elements), self._view
         ok, msg = True, ""
         if (cmd == "click" and re.search(r"most[- ]viewed|most views|highest view", self._goal or "", re.I)
                 and re.search(r"\b\d[\d.,]*\s*[KMB]\b", getattr(self.elements[int(args[0])], "meta", "") or "")):
@@ -1825,7 +1880,9 @@ class Lane:
                 notes.append(f"(code: the item you opened has {mv.group(0)} views)")
         if cmd in ("click", "type", "select", "search") and args and args[0].isdigit() and int(args[0]) in self._last_els:
             e0 = self._last_els[int(args[0])]
-            tgt = f" [{self._hide(e0.label)[:70]}{' · ' + self._hide(e0.meta) if getattr(e0, 'meta', '') else ''}]"   # views/channel kept in LOG
+            name0 = re.sub(r"\s+", " ", self._hide(e0.label) or "")       # one line: page text must not look like a LOG line of its own
+            tgt = f" [{name0[:70]}{' · ' + self._hide(e0.meta) if getattr(e0, 'meta', '') else ''}]"   # views/channel kept in LOG
+        notes += self._watch_delete(cmd, args, ok, changed)
         msg = self._hide(msg)
         note = f": {msg[:110]}" if ok and cmd in ("type", "go", "password", "select") and msg else ""
         res.log.append(f"{line}{tgt}  -> {'ok' + note if ok else 'FAILED: ' + (msg or '')[:120]}{' (view changed)' if changed else ''}")
@@ -2047,6 +2104,7 @@ class Lane:
         self._stop_ok = False          # only the step just before counts: a later one may have left the page
         if not keep_closes or getattr(self, "_seen_views", None) is None:
             self._seen_views = []          # screens seen this task (kept across the steps of one run_steps)
+            self._gone, self._deleting, self._picked = set(), None, ""     # see _watch_delete
         self._cur_goal, self._cur_confirmed = goal, confirmed
         if not keep_closes:
             self._closes = 0
@@ -2105,7 +2163,7 @@ class Lane:
         lines no longer hold what was typed on the first pages of a long form: finished sign-ups were refused for both."""
         view = self._look(res)
         whole = self._whole_log(res)
-        log = "\n".join(l[:200] for l in whole[-40:]) or "(nothing yet)"
+        log = "\n".join(_one_line(l)[:200] for l in whole[-40:]) or "(nothing yet)"
         for v in {v for l in whole for m in [re.match(r'note "(.+?)"', l)] if m for v in CODE_VALUE.findall(m.group(1))}:
             if v not in self._goal:
                 log = log.replace(v, MASK)          # a one-time code: that it was typed is enough
@@ -2167,6 +2225,46 @@ class Lane:
         except Exception:
             return view
 
+    def _watch_delete(self, cmd: str, args: list, ok: bool, changed: bool) -> list:
+        """Notes for the LOG when the code saw an item leave the page because of a delete click, or saw it come back.
+        Only the screens right before and right after the click count: after a scroll, a filter or another page a missing
+        item means nothing. Any doubt gives no note, and the done-check then keeps its usual rules."""
+        now, notes = _rows(self._view), []
+        listed = lambda name, rows: any(l == name for _, l in rows)
+        for name in [n for n in self._gone if listed(n, now)]:
+            self._gone.discard(name)
+            notes.append(f'{_verify.BACK_NOTE} "{name[:70]}" is on the screen again)')
+        if cmd == "wait" and self._deleting:
+            pass                               # the page may still be loading: look again
+        elif cmd == "click" and ok and args and args[0].isdigit() and int(args[0]) in self._last_els:
+            label = _one_line(self._hide(self._last_els[int(args[0])].label) or "")[:90].strip().lower()
+            m, was = DELETE_LABEL.match(label), _rows(self._last_view)
+            if m:
+                name = m.group(1).strip()
+                if not (name and listed(name, was)):       # a toolbar button: it acts on the item picked just before
+                    name = self._picked
+                self._picked = ""
+                if name and listed(name, was):
+                    self._deleting = (name, was)
+                elif not self._deleting:
+                    return notes
+            elif not (self._deleting and CONFIRM_LABEL.match(label)):
+                self._picked, self._deleting = label, None
+                return notes
+        else:
+            self._picked, self._deleting = "", None
+            return notes
+        if self._deleting and changed:
+            name, was = self._deleting
+            left = _left_page(name, was, now)
+            if left is not None:
+                self._gone.add(name)
+                self._picked, self._deleting = "", None
+                where = f' under the heading "{left[:50]}"' if left else ""
+                notes.append(f'{_verify.GONE_NOTE} "{name[:70]}"{where} was on the page right '
+                             "before this and is gone right after it; nothing else on the page changed)")
+        return notes
+
     def _look(self, res: Result) -> str:
         view = self._look_now(res)
         self._looked = (view, res.actions)
@@ -2180,6 +2278,7 @@ class Lane:
                 # tokens (same document-order numbering), and deep items are re-resolved by identity at click time.
                 return view + self._outline()
             except HandedBack:
+                self._picked, self._deleting = "", None      # what the user did is not known
                 res.log.append("paused: the user took over; resumed after Hand Back, re-reading the screen")
 
     def _run(self, goal: str, confirmed: str, res: Result, t_start: float) -> Result:
@@ -2190,7 +2289,7 @@ class Lane:
                 res.status = "timeout"
                 break
             res.turns += 1
-            log = "\n".join(res.log[-14:]) or "(nothing yet)"
+            log = "\n".join(map(_one_line, res.log[-14:])) or "(nothing yet)"
             msgs = [{"role": "system", "content": PLANNER},
                     {"role": "user", "content": f"GOAL: {goal}\nCONFIRMED: {confirmed or '(none)'}\nLOG:\n{log}\n\nELEMENTS:\n{view}"}]
             self._planner_state, self._actions_at_state = msgs[1]["content"], res.actions
@@ -2214,6 +2313,7 @@ class Lane:
                     cut.set()
                     return
                 except HandedBack:
+                    self._picked, self._deleting = "", None      # what the user did is not known
                     res.log.append("paused: the user took over; resumed after Hand Back, re-reading the screen")
                     outcome[0] = "changed"   # the rest of this plan was written for a screen that may be gone
                     cut.set()

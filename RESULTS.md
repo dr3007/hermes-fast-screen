@@ -43,6 +43,26 @@ On a normal multi-step task, A/B over three runs each: 41 to 43 s with the check
 measurable cost. Offline, 60 saved real screen states × 3 decision models: 0 false "done" at the veto threshold;
 6 synthetic traps (text typed but never added): 0 false "done".
 
+Delete tasks, second model (gpt-6-luna), 25 December 2026. Before, the check often rejected a delete that had worked, so the run
+ended as "failed" after deleting the right card. Now the code compares the page right before and right after the delete click. Only
+when it is the same page with nothing but that item's own block gone does it write that in the log, and only then are the delete
+rules used. A new text (it can be an error), a banner, another page or a jumped list means no log line and the usual rules.
+
+| screens (`./hrun bench/probe_done_delete.py <n> <group> [before]`) | real deletes accepted, before | now | failed ones accepted, now |
+|---|---|---|---|
+| `8 real`: the board from the end-to-end test | 0/8 | 8/8 | 0/40 |
+| `8 real`: the same, name still in a history | 8/8 | 7/8 | |
+| `8 real`: the same, name still in a "Deleted" message | 0/8 | 0/8 | |
+| `8 held`: other apps and Arabic | 32/48 | 48/48 | 0/80 |
+| `1 random`: 60 made-up boards | 22/60 | 60/60 | 0/114 |
+
+The failed ones in this probe still list the item or lost another one. Deletes that failed in other ways (an error text, an error
+page, a closed group, a jumped list, another folder) are tested on the comparison itself in `tests/test_lane_offline.py`. The probe
+writes the log line from one screen, so its "now" column assumes that the comparison found the item gone.
+End to end with an approved delete: 23/24. Still too strict: a task that deletes one card and moves another (0/8), a page that keeps
+showing the deleted name in a message, and apps where more than the item changes at the click (a mail list with a preview pane).
+Not covered: a list that drops the item at once and shows the error only later, on a screen the lane no longer reads.
+
 ## Real sites
 
 - Wikipedia in Safari: Riyadh population `7,009,100 (2022)` in 9.6 s; Kingdom Centre height and Riyadh's area in
@@ -127,7 +147,7 @@ Known limits. In these cases a run could end as "done" too early, if the done-ch
 
 | check | result |
 |---|---|
-| offline cases | 88/88 |
+| offline cases | 92/92 |
 | hiding of PINs and codes, offline | 23/23 |
 | mutation checks (`mutate_new.py`): each safety guard switched off must fail the suite | 43 mutants, 0 survived |
 | mutation checks (`mutate_gate.py`, `mutate_fence.py`) | both caught (exit 1 as expected) |
