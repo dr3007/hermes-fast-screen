@@ -128,8 +128,8 @@ def _handle(args, **kw):
     if res.status == "declined":
         out["next"] = "Tell the user it was not done. Don't retry it another way."
     if res.status == "needs_confirmation" and approval and approval["approved"]:
-        out["next"] = (f"Stopped before '{res.confirm_action}': his OK covers one press, and this needs a new one (often a second item of the "
-                       "same name). Look at final_view, tell the user what is done and what is left, and go on only if he wants it.")
+        out["next"] = (f"Stopped before '{' '.join(res.confirm_action.split())[:90]}': his OK covers one press, and this needs a new one (often a second item of the "
+                       "same name). Look at final_view, tell the user what is done and what is left (a question may still be open), and ask him before you go on.")
     return json.dumps(out, ensure_ascii=False)
 
 

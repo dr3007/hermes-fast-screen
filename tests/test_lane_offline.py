@@ -575,6 +575,7 @@ def _():
 @case("the user's OK is for one press and the question it opens, never for a second item of the same name")
 def _():
     import re
+    import types
     OK = "click Delete Old notes"
     page = lambda *x: [E(i, "AXButton" if re.match(r"Delete|Cancel|Send", l) else "AXStaticText", l) for i, l in enumerate(x, 1)]
     card, rest = ("Old notes", "Delete Old notes"), ("Pay rent", "Delete Pay rent")
@@ -599,6 +600,19 @@ def _():
     assert go((*card, *rest), ask, rest, press=["Delete Old notes", "Delete"])[0] == 2        # its own question
     assert go((*card, *rest), (*ask[:-1], "Delete Old notes"), rest)[0] == 2                  # the same words in the question
     assert go(two, (*two, "Cancel", "Delete"), (*card, *rest), rest, press=["Delete Old notes", "Delete", "Delete Old notes"])[0] == 2
+    D = "Delete Old notes"
+    for q in (("Close", "Delete"), ("Never mind", "Delete"), ("Delete",), ("إغلاق", "Delete")):                  # any question on top of the page
+        assert go((*card, *rest), (*card, *rest, *q), rest, press=[D, "Delete"])[0] == 2, q
+    assert go((*card, *rest, "Cancel"), (*card, *rest, "Cancel", "Cancel", "Delete"), rest, press=[D, "Delete"])[0] == 2    # an old Cancel
+    assert go((*card, *rest), (*card, *rest, "Sure?", "Delete"), (*card, *rest, "Really?", "Delete"), rest, press=[D, "Delete", "Delete"])[0] == 3
+    assert go((*card, *rest), (*card, *rest, "Click again to confirm"), rest)[0] == 2                              # the same button asks
+    assert go((*card, *rest), ("Delete it?", "Cancel", "Delete"), rest, press=[D, "Delete"])[0] == 2               # the page behind is hidden
+    for toast in (("Syncing", "Cancel"), ("No",), ("تراجع",), ("Undo",)):                                          # the item went: used up
+        assert go(two, (*card, *rest, *toast), rest)[0] == 1, toast
+    ln = mk()[1]; ln.b.els = page(*two); ln._goal = ln._cur_goal = "x"; ln.observe(); res = L.Result()              # "failed", but it worked
+    ln.b.click = lambda *a, **k: types.SimpleNamespace(ok=False, message="no answer", raw={}, effect="", code="", path="")
+    ln.run_line("click 2", res, OK); ln.b.els = page(*card, *rest); ln.observe()
+    assert ln.run_line("click 2", res, OK) == "stop", res.log
     assert go(("a", "Delete", "b", "Delete"), ("b", "Delete"), (), ok="click Delete", press=["Delete"] * 2)[0] == 1    # rows with a bare Delete
     assert go(("hi", "Send"), ("hi", "Send"), ("hi", "Send"), ok="click Send", goal="Send it", press=["Send"] * 2)[0] == 1
     # deleted one by one with a fresh OK each: still no proof for twins in one run
@@ -624,6 +638,24 @@ def _():
             b.els = page(*full)
         ln.run_line("done deleted", res, "")
         assert (L._verify.GONE_NOTE in seen[-1]) is not back and ('"Old notes"' in seen[-1].split("ELEMENTS:")[1]) is back, seen[-1]
+
+
+@case("an error shown for a moment after a delete is remembered: no proof, also after a refused done")
+def _():
+    page = lambda *x: [E(i, "AXButton" if l.startswith("Delete") else "AXStaticText", l) for i, l in enumerate(x, 1)]
+    for shown, proof in ((None, True), ("Could not save changes: network error", False), ("Old notes deleted", True)):
+        for refused in (False, True):
+            seen = []; ln = mk()[1]; b = ln.b; b.els = page("Pay rent", "Old notes", "Delete Old notes"); ln.gate = lambda *a: None
+            ln._goal = ln._cur_goal = 'Delete the card "Old notes".'; ln._cur_confirmed = ""; ln.observe(); res = L.Result()
+            ln.verify = lambda s: (seen.append(s), 0.02 if refused and len(seen) == 1 else 0.95)[1]
+            b.click = lambda *a, **k: (setattr(b, "els", page("Pay rent")), R())[1]
+            ln.run_line("click 3", res, ""); b.els = page("Pay rent", *([shown] if shown else [])); ln.observe()
+            if not refused:
+                b.els = page("Pay rent")
+            ln.run_line("done deleted", res, "")
+            if refused:
+                b.els = page("Pay rent"); ln.observe(); ln.run_line("done deleted", res, "")
+            assert len(seen) == 1 + refused and (L._verify.GONE_NOTE in seen[-1]) is proof, (shown, refused, seen[-1])
 
 
 @case("delete evidence: only for a task that is one delete with the names in quotes")

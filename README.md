@@ -53,9 +53,10 @@ Bot Screen lease, and the agent falls back to normal computer use when the lane 
   the board.`), the code saw the click take that item off the page, and at "done" the page is still the same with nothing new
   on it, such as an error (a "Deleted" message or a lower counter is fine). Anything else gets the usual rules, which can call a delete failed although it worked.
 - **Safety.** Delete / remove / pay / buy / send / post / sign-out / password steps are held. One approval covers one press
-  and the question that press opens; a second item with the same name needs a new approval. The tool itself raises
+  and the question that press opens; a second item with the same name needs a new approval. Not held: a delete picked from a
+  pop-up menu, and Return while a delete question is open. The tool itself raises
   Hermes's human approval prompt with the exact action. The calling model has no parameter to approve anything.
-  No answer, a "no", or nobody present (cron, `-q`) means `declined`. A "yes" unlocks that one element once.
+  No answer, a "no", or nobody present (cron, `-q`) means `declined`. A "yes" covers that one press and its question (see RESULTS.md for the limits).
 - **Take Over.** If you press Take Over on Bot Screen, the lane pauses without touching anything. After Hand Back it
   re-reads the screen and continues from there.
 

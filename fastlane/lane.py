@@ -504,8 +504,9 @@ def _covers(confirmed: str, label: str) -> bool:
     return bool(confirmed) and bool(lw) and lw <= _words(confirmed)
 
 
-# A question that came up after the approved press: its own "Delete" belongs to the same approval.
-DIALOG_WAY_OUT = re.compile(r"(?:cancel|no|keep(?: it)?|not now|don['’]t (?:delete|send|remove)|go back|إلغاء|الغاء|لا|تراجع)", re.I)
+# The way out of a question that hides the page behind it.
+DIALOG_WAY_OUT = re.compile(r"(?:cancel|close|dismiss|never ?mind|no|(?:no, )?keep(?: it)?|not now|don['’]t (?:delete|send|remove)|go back"
+                            r"|إلغاء|الغاء|إغلاق|لا|تراجع)", re.I)
 
 
 class HumanTookOver(RuntimeError):
@@ -591,6 +592,7 @@ class Lane:
         self.view_hash = ""
         self._gone, self._deleting, self._picked, self._after, self._proofs = set(), None, "", [], []
         self._twins: set = set()           # names that stood on the page more than once when one was deleted: no proof for them
+        self._new_since = False            # something new was seen on the page after a delete, such as an error: no proof any more
         self._ok_used = None               # the press the user's OK was spent on (see _ok_left)
         self._view = self._last_view = ""
         self._goal = ""
@@ -1430,24 +1432,33 @@ class Lane:
     # ---------- gate ----------
     def _ok_left(self, label: str) -> bool:
         """The user's OK is for one press. With two cards of one name it used to cover both, and the planner did delete both. After
-        that press only two more are his: the button of the question it opened (once), and the same press again when nothing at
-        all happened and the button names the only item of that name."""
+        that press these are still his, judged by the page before it:
+        - the question it opened (two at most): all of the old page is still there, and a button with this label is new;
+        - a question that hides the old page: most of it is gone, and a way out (Cancel) is new;
+        - the same press again: all of the old page is still there, and the button names the only item of that name.
+        When the item went, a part of the old page is missing and the rest is not: the OK is used up."""
         used = self._ok_used
         if used is None:
             return True
-        rows = _rows(self._view)
-        if not used["dialog"] and any("button" in r and DIALOG_WAY_OUT.fullmatch(l) and (r, l) not in used["rows"] for r, l in rows):
+        old, now = used["rows"], _rows(self._view)
+        missing, new = list(old), []
+        for r in now:
+            missing.remove(r) if r in missing else new.append(r)
+        low = _one_line(label).strip().lower()
+        if used["more"] < 2 and not missing and len(new) <= 15 and any("button" in r and _one_line(l).strip() == low for r, l in new):
             return True
-        m = DELETE_LABEL.match(_one_line(label).strip().lower())
-        return bool(m and used["once"] and used["label"] == label and not PLAIN_DELETE.fullmatch(m.group(1).strip()) and rows == used["rows"])
+        if not used["more"] and len(missing) * 2 > len(old) and any("button" in r and DIALOG_WAY_OUT.fullmatch(l) for r, l in new):
+            return True
+        m = DELETE_LABEL.match(low)
+        return bool(m and used["once"] and used["label"] == label and not PLAIN_DELETE.fullmatch(m.group(1).strip()) and not missing)
 
     def _spend_ok(self, label: str) -> None:
         rows = _rows(self._last_view)
         if self._ok_used is None:
             same = sum((x.label or "").strip().lower() == label.strip().lower() for x in self._last_els.values())
-            self._ok_used = {"label": label, "rows": rows, "once": same == 1, "dialog": False}
+            self._ok_used = {"label": label, "rows": rows, "once": same == 1, "more": 0}
         elif rows != self._ok_used["rows"]:
-            self._ok_used["dialog"] = True
+            self._ok_used["more"] += 1
 
     def gate(self, cmd: str, args: list[str], confirmed: str) -> Optional[str]:
         """None = allowed; else the exact action that needs the user's OK."""
@@ -1602,6 +1613,7 @@ class Lane:
         cmd, args = parts[0].lower(), parts[1:]
         if cmd not in ("click", "wait", "ask", "done", "fail", "find", "note"):
             self._picked, self._deleting = "", None      # see _watch_delete: only a click or a wait can finish a delete
+        self._note_new_rows()
         t0 = time.monotonic()
         need_click = getattr(self, "_require_click", False) and not any(
             l.startswith(("click ", "open ", "ensure ")) and "-> ok" in l for l in res.log)
@@ -1960,7 +1972,7 @@ class Lane:
             e0 = self._last_els[int(args[0])]
             name0 = re.sub(r"\s+", " ", self._hide(e0.label) or "")       # one line: page text must not look like a LOG line of its own
             tgt = f" [{name0[:70]}{' · ' + self._hide(e0.meta) if getattr(e0, 'meta', '') else ''}]"   # views/channel kept in LOG
-        if cmd == "click" and (ok or changed) and args and args[0].isdigit() and int(args[0]) in self._last_els:
+        if cmd == "click" and args and args[0].isdigit() and int(args[0]) in self._last_els:      # also a "failed" one: it may have worked
             pressed = self._last_els[int(args[0])].label or ""
             if RISKY.search(pressed):
                 self._spend_ok(pressed)
@@ -2307,6 +2319,13 @@ class Lane:
         except Exception:
             return view
 
+    def _note_new_rows(self) -> None:
+        """Called when the planner gets a page and before each command. An error that shows for a moment after a delete is gone again
+        when "done" is checked, so it is remembered here. A delete still in progress (its question is open) is not looked at."""
+        if self._gone and not self._deleting and not self._new_since:
+            known = set(self._after)
+            self._new_since = any(r not in known and not _deleted_message(r[1], self._gone) for r in _rows(self._view))
+
     def _proved_state(self, state: str) -> str:
         """The state for the done-check. The "deleted" notes stay in it only while they are still proof at this moment: the page
         is as it was right after the last delete (an error that came later is a new line), the task is one delete of exactly
@@ -2316,7 +2335,7 @@ class Lane:
         step = _asked_deletes(getattr(self, "_step", "") or self._goal)
         gone = {" ".join(n.split()).casefold() for n in self._gone}
         lines = state.split("\n")
-        ok = bool(step) and step <= gone <= task and now == self._after and not any(l.startswith(_verify.BACK_NOTE) for l in lines)
+        ok = bool(step) and step <= gone <= task and now == self._after and not self._new_since and not any(l.startswith(_verify.BACK_NOTE) for l in lines)
         if not ok:
             return "\n".join(l for l in lines if not l.startswith((_verify.GONE_NOTE, _verify.BACK_NOTE)))
         # An early "done" of the planner and its refusal are no evidence, but with them in the LOG 4 of 24 real deletes were refused.
@@ -2398,6 +2417,7 @@ class Lane:
             msgs = [{"role": "system", "content": PLANNER},
                     {"role": "user", "content": f"GOAL: {goal}\nCONFIRMED: {confirmed or '(none)'}\nLOG:\n{log}\n\nELEMENTS:\n{view}"}]
             self._planner_state, self._actions_at_state = msgs[1]["content"], res.actions
+            self._note_new_rows()
             if _DUMP:
                 with open(_DUMP, "a") as fh:
                     fh.write(f"\n===== turn {res.turns} =====\n{msgs[1]['content']}\n")
