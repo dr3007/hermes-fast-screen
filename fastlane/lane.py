@@ -261,6 +261,41 @@ def _rows(view: str) -> list:
     return out
 
 
+# Does the task ask to delete exactly this item? "Omar" is not "Omar Khan": seen in review, the planner takes the nearest name when
+# the right one is missing. Unsure means no, and then the usual rules of the done-check apply.
+_ITEM = (r"(?:cards?|contacts?|tasks?|files?|folders?|notes?|messages?|e-?mails?|events?|items?|rows?|reminders?|conversations?|tags?|teams?|projects?"
+         r"|entry|entries|البطاقة|بطاقة|المهمة|مهمة|الملف|ملف|المجلد|مجلد|الملاحظة|ملاحظة|الرسالة|رسالة|جهة|الاتصال|اتصال|الموعد|موعد|العنصر|عنصر)")
+_DELETE_VERB = r"(?<!\w)(?:delete|remove|erase|trash|احذف|إحذف|امسح|حذف|مسح)(?!\w)"
+_TO_ITEM = re.compile(rf"(?:\s|,|،|\0|(?:the|this|my|and|also|both|called|named|titled|و|باسم|اسمها|اسمه|{_ITEM})(?!\w))*", re.I)
+_AFTER_ITEM = re.compile(rf"(?:\s+{_ITEM}(?!\w))?(?:\s+(?:from|in|on)\s+(?:the|my|this)\s+(?:[\w-]+\s+){{0,3}}?(?:board|list|app|window|page|column|calendar|inbox|contacts)(?!\w))?"
+                         r"(?:\s+please)?\s*(?:[.!?](?:\s|$)|$)", re.I)
+_KEEPS = re.compile(r"\b(?:except|keep|but|not|never|without|other than|apart from|leave|unless|instead)\b|n['’]t\b|إلا|الا |عدا|لا |بدون|دون|غير|سوى", re.I)
+_QUOTED = re.compile(r"\"([^\"\n]*)\"|“([^”\n]*)”|«([^»\n]*)»|(?<!\w)'([^'\n]*)'(?!\w)")
+
+
+# The whole task is one delete. With a second job in it ("and tell me how many are left") the proof of the delete made the check
+# accept a "done" with that job undone (3 of 8), so such a task gets the usual rules.
+_ONLY_DELETE = re.compile(rf"\s*(?:(?:in|on|from|في|من)\s[^,.;:،\0]{{1,60}}[,:،]?\s+)?(?:please\s+)?{_DELETE_VERB}[^.;:!?]*[.!?]?\s*", re.I)
+_SECOND_JOB = re.compile(r"\b(?:then|after|before|so that|to|tell|report|say|read|count|show|list me|copy|move|rename|add|create|open|close|turn|sort|send|reply|"
+                         r"save|write|type|check|find|search|set|change|edit|archive|make|put|mark|go|click|empty|log|sign)\b|ثم|وبعد|وأخبر|واخبر|وقل|وانقل|وأضف|واضف|وافتح", re.I)
+
+
+def _names_item(goal: str, name: str) -> bool:
+    flat = lambda s: _one_line(s or "").strip().casefold()
+    name, goal = flat(name), flat(goal)
+    plain = _QUOTED.sub("\0", goal)
+    if not name or _KEEPS.search(plain) or not _ONLY_DELETE.fullmatch(plain.replace(name, "\0")) \
+            or _SECOND_JOB.search(re.sub(r"\b(?:from|in|on)\s+(?:the|my|this)\b[^,.]*?\b(?:board|list|app|window|page|column|calendar|inbox|contacts)\b", " ",
+                                         plain.replace(name, "\0"))):
+        return False
+    asked = lambda before: any(_TO_ITEM.fullmatch(before[m.end():]) for m in re.finditer(_DELETE_VERB, before, re.I))
+    for m in _QUOTED.finditer(goal):
+        if flat(next(g for g in m.groups() if g is not None)).rstrip(".") == name.rstrip(".") and asked(_QUOTED.sub("\0", goal[:m.start()])):
+            return True
+    return any(asked(plain[:m.start()]) and _AFTER_ITEM.match(plain[m.end():])
+               for m in re.finditer(rf"(?<!\w){re.escape(name)}(?!\w)", plain))
+
+
 def _deleted_message(text: str, names) -> bool:
     for n in names:
         text = text.replace(n, "")
@@ -1427,9 +1462,9 @@ class Lane:
             if RISKY.search(label or ""):
                 action = f"click {label}".strip()
                 return None if _covers(confirmed, label) else action
-        if cmd == "type" and len(args) >= 2:
+        if cmd in ("type", "search") and len(args) >= 2:
             e = self.elements.get(int(args[0]))
-            if _secret(e):
+            if _secret(e) and not (cmd == "search" and "secure" not in (e.role or "").lower() and re.search(r"\bsearch\b", e.label or "", re.I)):
                 return "enter a password or code (hand this step to the user)"
         if cmd == "password" and not (_authorizes(self._goal, ["password"]) or _covers(confirmed, "password")
                                       or re.search(r"\bsign ?up|create (an |your |a new )?account|register\b",
@@ -1582,7 +1617,7 @@ class Lane:
         if cmd == "ask" and not confirmed and self._stopped_at_password(" ".join(args), res):
             # Seen live in 4 of 7 good sign-ups: the work was done and the run ended by asking for the password. Pushing
             # the ask back is worse: pressed like that the planner made up a password (held) or ran out of time.
-            pr = self.verify(self._stop_state(res))
+            pr = self.verify(self._proved_state(self._stop_state(res)))
             if pr is not None and pr >= 0.5:
                 fields = [(e.label or "").strip() for e in self.elements.values() if (e.role in TEXT_ROLES or "secure" in (e.role or "").lower())
                           and not re.search(r"\bsearch\b|\burl\b", e.label or "", re.I)]
@@ -1788,11 +1823,15 @@ class Lane:
         elif cmd == "search" and len(args) >= 2:
             el = int(args[0])
             # A background cmd+a does nothing, so the new text used to land next to the old one ("steel routersteel router").
-            if not self._is_private(el) and _same_text(self._field_text(el) or "", args[1]):
+            flat = lambda s: " ".join((s or "").split()).casefold()
+            if not self._is_private(el) and flat(args[1]) and flat(self._field_text(el)) == flat(args[1]):
                 r = self.b.click(element=el)               # it already holds this text (typed just before): only focus it
                 ok, msg = r.ok, r.message
             else:
                 ok, msg = self.type_into(el, args[1])
+                if not ok and ADDRESS.search(self.elements[el].label or "") and flat(args[1]) \
+                        and flat(self._field_text(el)).startswith(flat(args[1])):
+                    ok = True                              # an address bar completes what was typed
             if ok:
                 ok = self.b.key("return").ok
         elif cmd in ("type", "select") and len(args) >= 2 and (why := self._invented(int(args[0]), args[1], res)):
@@ -2243,12 +2282,14 @@ class Lane:
 
     def _proved_state(self, state: str) -> str:
         """The state for the done-check. The "deleted" notes stay in it only while they are still proof at this moment: the page
-        is as it was right after the last delete (an error that came later is a new line), every deleted item is named in the
-        task, and the notes are the ones this code wrote."""
+        is as it was right after the last delete (an error that came later is a new line), the task asks to delete exactly those
+        items, none came back, and the notes are the ones this code wrote. Otherwise the check gets the text without them."""
         now = [r for r in _rows(self._view) if not _deleted_message(r[1], self._gone)]
-        goal = _one_line(self._cur_goal or "").lower()
-        ok = bool(self._gone) and now == self._after and all(n in goal for n in self._gone)
-        return "\n".join(l for l in state.split("\n") if not l.startswith(_verify.GONE_NOTE) or ok and l in self._proofs)
+        goal = getattr(self, "_step", "") or self._goal or ""         # the user's words, not the text run_steps puts around a step
+        lines = state.split("\n")
+        ok = bool(self._gone) and now == self._after and not any(l.startswith(_verify.BACK_NOTE) for l in lines) \
+            and not _KEEPS.search(_QUOTED.sub(" ", self._goal or "")) and all(_names_item(goal, n) for n in self._gone)
+        return "\n".join(l for l in lines if not l.startswith((_verify.GONE_NOTE, _verify.BACK_NOTE)) or ok and l in self._proofs)
 
     def _watch_delete(self, cmd: str, args: list, ok: bool, changed: bool) -> list:
         """Notes for the LOG when the code saw an item leave the page because of a delete click, or saw it come back.

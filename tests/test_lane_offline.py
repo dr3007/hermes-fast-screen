@@ -566,6 +566,39 @@ def _():
     assert proved((*top, "Delete all"), button="Delete all") == 0
 
 
+@case("delete evidence: the task must ask to delete exactly that item")
+def _():
+    n = L._names_item
+    for goal, name in (('Delete the card "Old notes" from the board.', "old notes"), ("Delete the contact Omar Khan.", "omar khan"),
+                       ("Delete the Old notes card from the board", "old notes"), ("In the Test window, delete the card Old notes.", "old notes"),
+                       ('Delete the cards "Old notes" and "Renew domain".', "renew domain"), ("احذف البطاقة «ملاحظات قديمة»", "ملاحظات قديمة"),
+                       ("Please delete “Buy milk and eggs” from the To do list", "buy milk and eggs"), ("Delete row 12 in the Tasks list.", "12")):
+        assert n(goal, name), (goal, name)
+    for goal, name in (('Delete the card "Old notes archive" from the board.', "old notes"), ("Delete the contact Omar Khan.", "omar"),
+                       ("Delete the contact Omar Khan.", "khan"), ("Delete Rock and Roll", "rock"), ("Delete the tag b.", "a"), ("Delete row 12.", "1"),
+                       ('Delete all cards except "Old notes".', "old notes"), ('Delete "Renew domain" but keep "Old notes".', "old notes"),
+                       ('Delete "A" and rename "B" to "C".', "b"), ('Delete the card "A" from the column "Done".', "done"),
+                       ("Delete the note Meeting in Riyadh", "meeting"), ('Open "Results", then delete "Old notes".', "results"),
+                       ("Delete the card Old note.", "old notes"), ('Delete "Old notes" and tell me how many cards are left.', "old notes"),
+                       ('Delete "Old notes". Read out the number of cards.', "old notes"), ('Open the board. Delete "Old notes".', "old notes"), ("Delete all cards.", "old notes"), ("", "x"), ("Delete x", "")):
+        assert not n(goal, name), (goal, name)
+
+
+@case("search: only the very same text is left as it is; a password field goes to the user; an address bar may complete")
+def _():
+    b, ln = mk(); did = []; b.key = lambda k, **kw: (did.append(k), R())[1]; res = L.Result(); gate = ln.gate; ln.gate = lambda *a: None
+    ln.type_into = lambda el, text: (did.append(text), (True, "x"))[1]
+    ln._field_text = lambda el: "C"
+    ln.run_line('search 1 "C++"', res, ""); assert did == ["C++", "return"], did
+    did.clear(); ln._field_text = lambda el: ""; ln.run_line('search 1 "?"', res, ""); assert did == ["?", "return"], did
+    ln.type_into = lambda el, text: (False, "x"); ln._field_text = lambda el: "wikipedia.org"
+    for label, want in (("Address bar", ["return"]), ("Search products", [])):
+        did.clear(); ln.observe(); ln.elements[1].label = label
+        ln.run_line('search 1 "wiki"', res, ""); assert did == want, (label, did)
+    ln.elements = {1: E(1, "AXSecureTextField", "Password"), 2: E(2, "AXTextField", "Search")}
+    assert gate("search", ["1", "hunter2"], "") and not gate("search", ["2", "steel"], "")
+
+
 @case("search replaces the old text, the way type does, and presses Return only when that worked")
 def _():
     b, ln = mk(); did = []

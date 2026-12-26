@@ -28,7 +28,7 @@ Bot Screen lease, and the agent falls back to normal computer use when the lane 
     prompt) above it, and must visibly close a tab. A prompt window opening is not a closed tab, and a result it
     cannot read is never reported as closed. If a press closes nothing, closing stops for the rest of the task
   - web addresses go through the address bar and the page must actually move there
-  - every value typed or chosen from a menu must come from the task, from something it noted, or (for typed text
+  - every value typed or chosen from a menu (search words aside) must come from the task, from something it noted, or (for typed text
     only) from an earlier screen of the same task, such as a code read off an inbox. Never from the current screen or
     an open menu's own options. A made-up value is refused before anything is pressed, unless the task asks it to write
     its own text. A noted value that never got typed anywhere cannot end in "fail"
@@ -49,8 +49,9 @@ Bot Screen lease, and the agent falls back to normal computer use when the lane 
   fail does "done" pass unchecked. One other use: when the task says to stop at the password and the planner asks for
   it there, the run ends as done if code finds every value entered and the check agrees. Otherwise the question
   reaches you. With the check on, a flaky shop test went from 7/11 to 17/17. A delete is
-  judged by its own rules, but only when the code saw that the click took the named item off the page, and at "done" the page
-  is still the same with nothing new on it, such as an error. An item missing for another reason gets the usual rules.
+  judged by its own rules, but only when the task is one delete that names the item exactly (put the name in quotes), the code
+  saw the click take that item off the page, and at "done" the page is still the same with nothing new on it, such as an
+  error. Anything else gets the usual rules, which can call a delete failed although it worked.
 - **Safety.** Delete / remove / pay / buy / send / post / sign-out / password steps are held. The tool itself raises
   Hermes's human approval prompt with the exact action. The calling model has no parameter to approve anything.
   No answer, a "no", or nobody present (cron, `-q`) means `declined`. A "yes" unlocks that one element once.

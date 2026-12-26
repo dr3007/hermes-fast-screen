@@ -90,14 +90,18 @@ def _wants_delete(goal: str) -> bool:
     return bool(_DELETES.search(plain)) and not _NOT_AN_ITEM.search(plain)
 
 
+def _delete_seen(state: str) -> bool:
+    """The delete rules apply: the code saw the delete and the task asks for one."""
+    m = re.match(r"GOAL: (.*?)\nCONFIRMED:.*?\nLOG:\n(.*?)\n\nELEMENTS:", state, re.S)
+    notes = re.findall(rf"^(?:{re.escape(GONE_NOTE)}|{re.escape(BACK_NOTE)})", m.group(2), re.M) if m else []
+    return bool(notes) and BACK_NOTE not in notes and _wants_delete(m.group(1))
+
+
 def _second_opinion(state: str) -> Optional[float]:
     from .llm import stream_chat
     stats["second"] += 1
-    m = re.match(r"GOAL: (.*?)\nCONFIRMED:.*?\nLOG:\n(.*?)\n\nELEMENTS:", state, re.S)
-    notes = re.findall(rf"^(?:{re.escape(GONE_NOTE)}|{re.escape(BACK_NOTE)})", m.group(2), re.M) if m else []
-    delete = bool(notes) and BACK_NOTE not in notes and _wants_delete(m.group(1))
     got = []
-    r = stream_chat([{"role": "system", "content": DELETE_QUESTION if delete else SECOND_QUESTION},
+    r = stream_chat([{"role": "system", "content": DELETE_QUESTION if _delete_seen(state) else SECOND_QUESTION},
                      {"role": "user", "content": "STATE:\n" + state[:14000]}],
                     model=SECOND_MODEL, on_text=got.append, reasoning_effort="low", max_tokens=300, timeout=8.0)
     return _yes_no("".join(got) or r.get("text") or "")
@@ -109,7 +113,7 @@ def done_probability(state: str, timeout: float = 4.0) -> Optional[float]:
     stats["calls"] += 1
     try:
         # A delete the code saw goes to the second model at once: its delete rules are the ones that were measured with that note.
-        if _api_key() and t >= _first_off_until and f"\n{GONE_NOTE}" not in state:
+        if _api_key() and t >= _first_off_until and not _delete_seen(state):
             try:
                 p = _decision(state, timeout)
                 if p is not None:
