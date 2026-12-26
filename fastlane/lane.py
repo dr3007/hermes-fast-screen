@@ -235,6 +235,8 @@ NOT_BUTTONS = {"AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "
 NEW_ACCOUNT = re.compile(r"(?:create|sign ?-?up|register|join|get started)\b|(?:إنشاء|انشاء)", re.I)
 LOG_IN = re.compile(r"(?:log ?-?in|sign ?-?in)\b|(?:تسجيل الدخول|دخول)", re.I)
 DELETE_LABEL = re.compile(r"(?:delete|remove|erase|discard|trash|move to (?:trash|bin)|حذف|إزالة)\b(.*)$", re.I)
+PLAIN_DELETE = re.compile(r"(?:(?:the |this )?(?:selected )?(?:selected|items?|event|card|message|file|task|row|conversation|note))?", re.I)
+ITEM_CONTROL = re.compile(r"(?:move|edit|open|view|share|rename|copy|more|options|menu|actions|archive|pin|mark (?:as )?(?:done|read))\b.{0,12}", re.I)
 CONFIRM_LABEL = re.compile(r"(?:ok|yes|confirm|continue|نعم|موافق|تأكيد)\b", re.I)
 DELETED_MESSAGE = re.compile(r"(?:undo|(?:(?:the )?(?:item|card|file|message|event|row|task) )?(?:was |has been )?(?:successfully )?(?:deleted|removed)"
                              r"(?: successfully)?|moved to (?:the )?(?:trash|bin)|تراجع|تم الحذف(?: بنجاح)?)[.!]?", re.I)
@@ -259,12 +261,18 @@ def _rows(view: str) -> list:
     return out
 
 
+def _deleted_message(text: str, names) -> bool:
+    for n in names:
+        text = text.replace(n, "")
+    return bool(DELETED_MESSAGE.fullmatch(text.strip(' "“”:')))
+
+
 def _left_page(name: str, was: list, now: list) -> Optional[str]:
     """The heading the item stood under ("" = none) if the page is the same one with only that item's block gone, else None.
     Besides that only a "Deleted" message, an Undo button and counters one lower may differ: a new text can be an error, and
     a page that changed in another way may just not show the item."""
     known = set(was)
-    now = [r for r in now if r in known or not DELETED_MESSAGE.fullmatch(r[1].replace(name, "").strip(' "“”:'))]
+    now = [r for r in now if r in known or not _deleted_message(r[1], [name])]
     if name in [l for _, l in now]:
         return None
     lower = lambda r: re.sub(r"\d+", lambda m: str(int(m.group()) - 1), " ".join(r), count=1)
@@ -282,6 +290,9 @@ def _left_page(name: str, was: list, now: list) -> Optional[str]:
             if name in [l for _, l in block]:
                 rows = sum(r.startswith(("row", "outlinerow", "cell")) for r, _ in block)
                 buttons = sum(bool(DELETE_LABEL.match(l)) for r, l in block if r.startswith("button"))
+                own = lambda r, l: name in l or DELETE_LABEL.fullmatch(l) and "button" in r or "button" in r and ITEM_CONTROL.fullmatch(l)
+                if not all(own(r, l) for r, l in block):
+                    return None                # something else went with it
                 heads = [l for r, l in was[:start] if r.startswith("heading")]
                 return None if rows > 1 or buttons > 1 or any(r.startswith("heading") and l != name for r, l in block) else (heads or [""])[-1]
     return None
@@ -546,7 +557,7 @@ class Lane:
         self.elements: dict = {}
         self._last_els: dict = {}
         self.view_hash = ""
-        self._gone, self._deleting, self._picked = set(), None, ""
+        self._gone, self._deleting, self._picked, self._after, self._proofs = set(), None, "", [], []
         self._view = self._last_view = ""
         self._goal = ""
         self._closes = 0
@@ -1532,6 +1543,8 @@ class Lane:
         except ValueError:
             parts = line.split()
         cmd, args = parts[0].lower(), parts[1:]
+        if cmd not in ("click", "wait", "ask", "done", "fail", "find", "note"):
+            self._picked, self._deleting = "", None      # see _watch_delete: only a click or a wait can finish a delete
         t0 = time.monotonic()
         need_click = getattr(self, "_require_click", False) and not any(
             l.startswith(("click ", "open ", "ensure ")) and "-> ok" in l for l in res.log)
@@ -1653,7 +1666,7 @@ class Lane:
                 view = self._look(res)
                 log = "\n".join(map(_one_line, res.log[-14:])) or "(nothing yet)"
                 state = f"GOAL: {self._cur_goal}\nCONFIRMED: {self._cur_confirmed or '(none)'}\nLOG:\n{log}\n\nELEMENTS:\n{view}"
-            pr = self.verify(state)
+            pr = self.verify(self._proved_state(state))
             self._stop_ok = pr is not None and pr >= 0.5 and self._at_the_stop(res)
             if pr is None and res.actions == 0 and getattr(self.b, "mutations", 0) == 0:
                 # Seen live: the check had no answer (its plan was used up) and "done" passed with the old text on screen.
@@ -1774,11 +1787,14 @@ class Lane:
             return "changed"
         elif cmd == "search" and len(args) >= 2:
             el = int(args[0])
-            self.b.click(element=el)
-            self.b.key("cmd+a")
-            r = self.b.type_text(args[1])
-            r2 = self.b.key("return")
-            ok, msg = (r.ok or "Inserted" in (r.message or "")) and r2.ok, r.message
+            # A background cmd+a does nothing, so the new text used to land next to the old one ("steel routersteel router").
+            if not self._is_private(el) and _same_text(self._field_text(el) or "", args[1]):
+                r = self.b.click(element=el)               # it already holds this text (typed just before): only focus it
+                ok, msg = r.ok, r.message
+            else:
+                ok, msg = self.type_into(el, args[1])
+            if ok:
+                ok = self.b.key("return").ok
         elif cmd in ("type", "select") and len(args) >= 2 and (why := self._invented(int(args[0]), args[1], res)):
             res.log.append(f"{line}  -> not run: {why}")
             return "changed"
@@ -2104,7 +2120,7 @@ class Lane:
         self._stop_ok = False          # only the step just before counts: a later one may have left the page
         if not keep_closes or getattr(self, "_seen_views", None) is None:
             self._seen_views = []          # screens seen this task (kept across the steps of one run_steps)
-            self._gone, self._deleting, self._picked = set(), None, ""     # see _watch_delete
+            self._gone, self._deleting, self._picked, self._after, self._proofs = set(), None, "", [], []     # see _watch_delete
         self._cur_goal, self._cur_confirmed = goal, confirmed
         if not keep_closes:
             self._closes = 0
@@ -2225,6 +2241,15 @@ class Lane:
         except Exception:
             return view
 
+    def _proved_state(self, state: str) -> str:
+        """The state for the done-check. The "deleted" notes stay in it only while they are still proof at this moment: the page
+        is as it was right after the last delete (an error that came later is a new line), every deleted item is named in the
+        task, and the notes are the ones this code wrote."""
+        now = [r for r in _rows(self._view) if not _deleted_message(r[1], self._gone)]
+        goal = _one_line(self._cur_goal or "").lower()
+        ok = bool(self._gone) and now == self._after and all(n in goal for n in self._gone)
+        return "\n".join(l for l in state.split("\n") if not l.startswith(_verify.GONE_NOTE) or ok and l in self._proofs)
+
     def _watch_delete(self, cmd: str, args: list, ok: bool, changed: bool) -> list:
         """Notes for the LOG when the code saw an item leave the page because of a delete click, or saw it come back.
         Only the screens right before and right after the click count: after a scroll, a filter or another page a missing
@@ -2241,7 +2266,9 @@ class Lane:
             m, was = DELETE_LABEL.match(label), _rows(self._last_view)
             if m:
                 name = m.group(1).strip()
-                if not (name and listed(name, was)):       # a toolbar button: it acts on the item picked just before
+                if label.startswith("remove") and not re.search(r"\bremov", self._goal or "", re.I):
+                    name = ""                              # out of a list or a team is not deleted
+                elif PLAIN_DELETE.fullmatch(name):         # a toolbar button: it acts on the item picked just before
                     name = self._picked
                 self._picked = ""
                 if name and listed(name, was):
@@ -2261,8 +2288,10 @@ class Lane:
                 self._gone.add(name)
                 self._picked, self._deleting = "", None
                 where = f' under the heading "{left[:50]}"' if left else ""
+                self._after = [r for r in now if not _deleted_message(r[1], self._gone)]
                 notes.append(f'{_verify.GONE_NOTE} "{name[:70]}"{where} was on the page right '
                              "before this and is gone right after it; nothing else on the page changed)")
+                self._proofs.append(notes[-1])
         return notes
 
     def _look(self, res: Result) -> str:

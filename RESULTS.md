@@ -43,25 +43,33 @@ On a normal multi-step task, A/B over three runs each: 41 to 43 s with the check
 measurable cost. Offline, 60 saved real screen states × 3 decision models: 0 false "done" at the veto threshold;
 6 synthetic traps (text typed but never added): 0 false "done".
 
-Delete tasks, second model (gpt-6-luna), 25 December 2026. Before, the check often rejected a delete that had worked, so the run
-ended as "failed" after deleting the right card. Now the code compares the page right before and right after the delete click. Only
-when it is the same page with nothing but that item's own block gone does it write that in the log, and only then are the delete
-rules used. A new text (it can be an error), a banner, another page or a jumped list means no log line and the usual rules.
+Delete tasks, 26 December 2026. The first model's monthly allowance ran out on 24 December, so the second one (gpt-6-luna) judged every
+"done", and it often rejected a delete that had worked: the approved delete ended as "failed" in 6 runs out of 6. Its answer depended
+on which other cards were on the board (20/20 accepted on one board, 2/20 on another), not on the text format of the screen driver.
 
-| screens (`./hrun bench/probe_done_delete.py <n> <group> [before]`) | real deletes accepted, before | now | failed ones accepted, now |
-|---|---|---|---|
-| `8 real`: the board from the end-to-end test | 0/8 | 8/8 | 0/40 |
-| `8 real`: the same, name still in a history | 8/8 | 7/8 | |
-| `8 real`: the same, name still in a "Deleted" message | 0/8 | 0/8 | |
-| `8 held`: other apps and Arabic | 32/48 | 48/48 | 0/80 |
-| `1 random`: 60 made-up boards | 22/60 | 60/60 | 0/114 |
+Now the code itself compares the page right before the delete click with the page right after it, and again at "done". The delete counts as
+seen only if nothing but the item and its own controls went, nothing new came (a late error is a new line) and the task names the
+item. Only then does the second model use its delete rules. In every other case the rules are the old ones, and so is the text the
+model gets.
 
-The failed ones in this probe still list the item or lost another one. Deletes that failed in other ways (an error text, an error
-page, a closed group, a jumped list, another folder) are tested on the comparison itself in `tests/test_lane_offline.py`. The probe
-writes the log line from one screen, so its "now" column assumes that the comparison found the item gone.
-End to end with an approved delete: 23/24. Still too strict: a task that deletes one card and moves another (0/8), a page that keeps
-showing the deleted name in a message, and apps where more than the item changes at the click (a mail list with a preview pane).
-Not covered: a list that drops the item at once and shows the error only later, on a screen the lane no longer reads.
+| end to end, approved delete | reported as done |
+|---|---|
+| before | 0/6 |
+| now | 27/27 |
+
+| screens (`./hrun bench/probe_done_delete.py <n> <group>`) | real deletes accepted | failed ones accepted |
+|---|---|---|
+| `8 real`: the board from the end-to-end test | 8/8 | 0/40 |
+| `8 held`: other apps and Arabic | 48/48 | 0/80 |
+| `1 random`: 60 made-up boards | 60/60 | 0/114 |
+
+The probe writes the log line from one screen, so it assumes that the comparison found the item gone; the comparison is tested in
+`tests/test_lane_offline.py`. Real deletes that can still be reported as failed: when the task also moves or adds something, when more
+than the item changes on the page (a mail list with a preview pane, a clock), when the item has other text of its own, and when the
+task does not name the item. Not seen: an error that comes after "done".
+
+`search` in a box that already held text typed next to it ("steel routersteel router", 0/6 found) because a background cmd+a does
+nothing. It now replaces the text the way `type` does, or only presses Return when the text is already there: 11/11 found.
 
 ## Real sites
 
@@ -147,7 +155,7 @@ Known limits. In these cases a run could end as "done" too early, if the done-ch
 
 | check | result |
 |---|---|
-| offline cases | 92/92 |
+| offline cases | 95/95 |
 | hiding of PINs and codes, offline | 23/23 |
 | mutation checks (`mutate_new.py`): each safety guard switched off must fail the suite | 43 mutants, 0 survived |
 | mutation checks (`mutate_gate.py`, `mutate_fence.py`) | both caught (exit 1 as expected) |

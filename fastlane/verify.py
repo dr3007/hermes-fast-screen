@@ -108,7 +108,8 @@ def done_probability(state: str, timeout: float = 4.0) -> Optional[float]:
     t = time.monotonic()
     stats["calls"] += 1
     try:
-        if _api_key() and t >= _first_off_until:
+        # A delete the code saw goes to the second model at once: its delete rules are the ones that were measured with that note.
+        if _api_key() and t >= _first_off_until and f"\n{GONE_NOTE}" not in state:
             try:
                 p = _decision(state, timeout)
                 if p is not None:

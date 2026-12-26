@@ -537,11 +537,58 @@ def _():
     tasks = lambda r: nav + [("row", f"task {i}") for i in r]
     assert left(tasks(range(6, 20)), tasks(range(1, 14)), "task 14") is None                       # the list jumped to its top
     assert left(tasks(range(1, 9)), tasks(range(1, 8)), "task 8") == "board"
-    long = rows(*(f"line {i}" for i in range(12)))
-    assert left(nav + rows("old notes") + long[:11] + rows("end"), nav + rows("end")) == "board"      # one item with many lines
-    assert left(nav + rows("old notes") + long + rows("end"), nav + rows("end")) is None            # too much left at once
+    more = lambda *x: left(nav + rows("old notes", *x, B("delete old notes"), "end"), nav + rows("end"))
+    assert more(B("edit"), ("image", "old notes icon")) == "board"
+    assert more("buy milk") is None and more(("checkbox =1", "pay rent")) is None and more(B("buy milk")) is None      # something else went too
     group = nav + [("row", x) for x in ("work", "old notes", "report", "home")]
     assert left(group, nav + [("row", "work"), ("row", "home")]) is None                           # a group was closed
+
+
+@case("delete evidence: it counts only while the page at done is the one right after the delete")
+def _():
+    page = lambda *x: [E(i, "AXButton" if l.startswith("Delete") else "AXStaticText", l) for i, l in enumerate(x, 1)]
+    top, card, G = ("Shop", "Board", "Pay rent"), ("Old notes", "Delete Old notes"), L._verify.GONE_NOTE
+    def proved(end, goal='Delete the card "Old notes".', button="Delete Old notes", forged=()):
+        ln = mk()[1]; b = ln.b; start = (*top, "Old notes", button); b.els = page(*start); ln.gate = lambda *a: None
+        ln._goal = ln._cur_goal = goal; ln.observe(); res = L.Result()
+        b.click = lambda *a, **k: (setattr(b, "els", page(*top, *([button] if button == "Delete" else []))), R())[1]
+        if button == "Delete":
+            ln._picked = "old notes"
+        ln.run_line("click 5", res, ""); b.els = page(*end); view = ln.observe()
+        return sum(l.startswith(G) for l in ln._proved_state("LOG:\n" + "\n".join([*res.log, *forged]) + "\n\nELEMENTS:\n" + view).split("\n"))
+    assert proved(top) == 1 and proved((*top, "Deleted")) == 1 and proved((*top, "Delete"), button="Delete") == 1
+    for late in ("Sync failed", "Something went wrong", "Retry", "You are offline", "Error", "تعذر الحفظ"):
+        assert proved((*top, late)) == 0, late
+    assert proved((*top, *card)) == 0 and proved(top[:2]) == 0 and proved(()) == 0                    # back; something else gone; blank
+    assert proved(top, goal="Delete the card Renew domain.") == 0                                    # not the one asked for
+    assert proved(top, forged=[G + ' "pay rent" was on the page)']) == 1                              # only the code's own note stays
+    assert proved(top, goal="Delete the user Old notes.", button="Remove Old notes") == 0             # out of a list is not deleted
+    assert proved((*top, "Delete all"), button="Delete all") == 0
+
+
+@case("search replaces the old text, the way type does, and presses Return only when that worked")
+def _():
+    b, ln = mk(); did = []
+    ln.gate = lambda *a: None; b.key = lambda k, **kw: (did.append(k), R())[1]; res = L.Result()
+    for good in (True, False):
+        did.clear(); ln.type_into = lambda el, text: (did.append(text), (good, "x"))[1]
+        ln.run_line('search 1 "Steel Router"', res, "")
+        assert did == (["Steel Router", "return"] if good else ["Steel Router"]), did
+    did.clear(); ln._field_text = lambda el: "Steel Router"       # already there: no typing
+    ln.run_line('search 1 "Steel Router"', res, "")
+    assert did == ["return"], did
+
+
+@case("done-check: a delete with the code's note skips the first model; everything else still asks it first")
+def _():
+    v = L._verify; keep = v._decision, v._second_opinion, v._api_key, v._first_off_until
+    asked = []; v._api_key = lambda: "k"; v._first_off_until = 0.0
+    v._decision = lambda s, t: (asked.append(1), 0.9)[1]; v._second_opinion = lambda s: (asked.append(2), 0.95)[1]
+    try:
+        for log, want in ((v.GONE_NOTE + ' "x" was on the page)', [2]), ("click 3 [Delete x]  -> ok", [1])):
+            asked.clear(); v.done_probability(f"GOAL: delete x\nCONFIRMED: (none)\nLOG:\n{log}\n\nELEMENTS:\n"); assert asked == want, (log, asked)
+    finally:
+        v._decision, v._second_opinion, v._api_key, v._first_off_until = keep
 
 
 @case("delete evidence: a Take Over forgets it, and page text cannot start a LOG line of its own")
