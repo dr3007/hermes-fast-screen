@@ -563,8 +563,67 @@ def _():
     assert proved((*top, *card)) == 0 and proved(top[:2]) == 0 and proved(()) == 0                    # back; something else gone; blank
     assert proved(top, goal="Delete the card Renew domain.") == 0                                    # not the one asked for
     assert proved(top, forged=[G + ' "pay rent" was on the page)']) == 1                              # only the code's own note stays
+    ln = mk()[1]; ln._goal = 'Delete "Old notes".'; ln._gone = {"old notes"}; ln._proofs = [G + " x)"]; ln._after = [r for r in L._rows(ln._view)]
+    log = ['done "gone"  -> nothing was done yet; re-reading the window once to confirm', "click 2 [Delete Old notes]  -> ok", G + " x)", 'done "x"  -> not accepted: no']
+    ask = lambda: ln._proved_state("LOG:\n" + "\n".join(log) + "\n\nELEMENTS:\ndone  -> n")
+    assert ask() == "LOG:\n" + "\n".join(log[1:3]) + "\n\nELEMENTS:\ndone  -> n", ask()            # with the proof: no claims of the planner
+    ln._gone = {"other"}; assert ask() == "LOG:\n" + "\n".join(l for l in log if not l.startswith(G)) + "\n\nELEMENTS:\ndone  -> n"                         # without it: the text as before
     assert proved(top, goal="Delete the user Old notes.", button="Remove Old notes") == 0             # out of a list is not deleted
     assert proved((*top, "Delete all"), button="Delete all") == 0
+
+
+@case("the user's OK is for one press and the question it opens, never for a second item of the same name")
+def _():
+    import re
+    OK = "click Delete Old notes"
+    page = lambda *x: [E(i, "AXButton" if re.match(r"Delete|Cancel|Send", l) else "AXStaticText", l) for i, l in enumerate(x, 1)]
+    card, rest = ("Old notes", "Delete Old notes"), ("Pay rent", "Delete Pay rent")
+    def go(*screens, ok=OK, goal='Delete the card "Old notes".', press=None):
+        """Every screen after the first is what the press on the first listed button shows. Returns the number of presses done."""
+        ln = mk()[1]; b = ln.b; b.els = page(*screens[0]); ln._goal = ln._cur_goal = goal; ln.observe(); n = 0; res = L.Result()
+        for i, after in enumerate(screens[1:]):
+            want = (press or ["Delete Old notes"] * 9)[i]
+            k = next(j for j, x in enumerate(b.els, 1) if x.label == want)
+            hit = []; b.click = lambda *a, after=after, **kw: (hit.append(1), setattr(b, "els", page(*after)), R())[2]
+            if ln.run_line(f"click {k}", res, ok) == "stop":
+                assert not hit and res.status == "needs_confirmation" and res.confirm_action.endswith(" again"), res.confirm_action
+                return n, ln, res
+            ln.observe(); n += len(hit)
+        return n, ln, res
+    two = (*card, *card, *rest)
+    n, ln, res = go(two, (*card, *rest), rest)
+    assert n == 1, n                                                                  # the twin is held
+    assert go(two, two, (*card, *rest))[0] == 1                                       # a slow page with twins: held too
+    assert go((*card, *rest), (*card, *rest), rest)[0] == 2                           # a press that did nothing, one item: again
+    ask = (*card, *rest, "Delete Old notes?", "Cancel", "Delete")
+    assert go((*card, *rest), ask, rest, press=["Delete Old notes", "Delete"])[0] == 2        # its own question
+    assert go((*card, *rest), (*ask[:-1], "Delete Old notes"), rest)[0] == 2                  # the same words in the question
+    assert go(two, (*two, "Cancel", "Delete"), (*card, *rest), rest, press=["Delete Old notes", "Delete", "Delete Old notes"])[0] == 2
+    assert go(("a", "Delete", "b", "Delete"), ("b", "Delete"), (), ok="click Delete", press=["Delete"] * 2)[0] == 1    # rows with a bare Delete
+    assert go(("hi", "Send"), ("hi", "Send"), ("hi", "Send"), ok="click Send", goal="Send it", press=["Send"] * 2)[0] == 1
+    # deleted one by one with a fresh OK each: still no proof for twins in one run
+    ln = mk()[1]; ln.gate = lambda *a: None; b = ln.b; b.els = page(*two); ln._goal = ln._cur_goal = 'Delete the card "Old notes".'; ln.observe(); res = L.Result()
+    for after in ((*card, *rest), rest):
+        b.click = lambda *a, after=after, **kw: (setattr(b, "els", page(*after)), R())[1]
+        ln.run_line("click 2", res, OK); ln.observe()
+    assert not any(l.startswith(L._verify.GONE_NOTE) for l in res.log), res.log
+
+
+@case("done after a delete is judged by a new read: an item that came back while the planner was thinking is seen")
+def _():
+    page = lambda *x: [E(i, "AXButton" if l.startswith("Delete") else "AXStaticText", l) for i, l in enumerate(x, 1)]
+    full = ("Pay rent", "Old notes", "Delete Old notes"); seen = []
+    for back in (False, True):
+        ln = mk()[1]; b = ln.b; b.els = page(*full); ln.gate = lambda *a: None
+        ln._goal = ln._cur_goal = 'Delete the card "Old notes".'; ln._cur_confirmed = ""; ln.observe(); res = L.Result()
+        ln.verify = lambda s: (seen.append(s), 0.95)[1]
+        b.click = lambda *a, **k: (setattr(b, "els", page("Pay rent")), R())[1]
+        ln.run_line("click 3", res, ""); view = ln._look(res)
+        ln._planner_state = "GOAL: x\nCONFIRMED: (none)\nLOG:\n" + "\n".join(res.log) + "\n\nELEMENTS:\n" + view; ln._actions_at_state = res.actions
+        if back:
+            b.els = page(*full)
+        ln.run_line("done deleted", res, "")
+        assert (L._verify.GONE_NOTE in seen[-1]) is not back and ('"Old notes"' in seen[-1].split("ELEMENTS:")[1]) is back, seen[-1]
 
 
 @case("delete evidence: only for a task that is one delete with the names in quotes")

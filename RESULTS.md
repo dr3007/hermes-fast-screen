@@ -55,7 +55,7 @@ then does the second model use its delete rules. In every other case it uses the
 | end to end, approved delete | reported as done |
 |---|---|
 | before | 0/6 |
-| now | 8/8, each with the proof below |
+| now | 19/19 |
 
 | screens (`./hrun bench/probe_done_delete.py <n> <group>`) | real deletes accepted | failed ones accepted |
 |---|---|---|
@@ -68,6 +68,18 @@ The probe writes the log line from one screen, so it assumes that the code found
 any other way (no quotes, a named board or column, a condition, a second job), when more than the item changes on the page (a mail list
 with a preview pane, a clock), and when the item has other text of its own. Not seen: an error that comes after "done", or one that the planner closed with OK. A few runs
 took 40 s instead of 10; the done-check was not the slow part.
+
+One approval, one press. With two cards called "Old notes" on the board and one approval, the version before deleted both in 4 runs
+out of 4. Now it never deleted more than one in 12 runs: it stops for a new approval, and
+3 of the 12 ended before any delete. The approval
+still covers the button of the question that the press opens, and the same press again when nothing on the page changed and only one
+item has that name.
+
+The contact form ended as done in 11 of 14 runs, before in 10 of 13; the form was sent in all of them. In 2 more runs the planner never
+pressed Submit; they were reported as declined and partial, not as done.
+
+After a delete the page is read again before the check, so an item that came back while the planner was thinking is seen. A page that
+only hides or archives the item looks the same as a delete.
 
 `search` in a box that already held text typed next to it ("steel routersteel router", 0/6 found) because a background cmd+a does
 nothing. It now replaces the text the way `type` does, or only presses Return when the text is already there: 19/19 found. A box with other
@@ -157,7 +169,7 @@ Known limits. In these cases a run could end as "done" too early, if the done-ch
 
 | check | result |
 |---|---|
-| offline cases | 97/97 |
+| offline cases | 99/99 |
 | hiding of PINs and codes, offline | 23/23 |
 | mutation checks (`mutate_new.py`): each safety guard switched off must fail the suite | 43 mutants, 0 survived |
 | mutation checks (`mutate_gate.py`, `mutate_fence.py`) | both caught (exit 1 as expected) |

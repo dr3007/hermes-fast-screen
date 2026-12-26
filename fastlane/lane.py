@@ -504,6 +504,10 @@ def _covers(confirmed: str, label: str) -> bool:
     return bool(confirmed) and bool(lw) and lw <= _words(confirmed)
 
 
+# A question that came up after the approved press: its own "Delete" belongs to the same approval.
+DIALOG_WAY_OUT = re.compile(r"(?:cancel|no|keep(?: it)?|not now|don['’]t (?:delete|send|remove)|go back|إلغاء|الغاء|لا|تراجع)", re.I)
+
+
 class HumanTookOver(RuntimeError):
     pass
 
@@ -586,6 +590,8 @@ class Lane:
         self._last_els: dict = {}
         self.view_hash = ""
         self._gone, self._deleting, self._picked, self._after, self._proofs = set(), None, "", [], []
+        self._twins: set = set()           # names that stood on the page more than once when one was deleted: no proof for them
+        self._ok_used = None               # the press the user's OK was spent on (see _ok_left)
         self._view = self._last_view = ""
         self._goal = ""
         self._closes = 0
@@ -1422,6 +1428,27 @@ class Lane:
         return "unreadable"
 
     # ---------- gate ----------
+    def _ok_left(self, label: str) -> bool:
+        """The user's OK is for one press. With two cards of one name it used to cover both, and the planner did delete both. After
+        that press only two more are his: the button of the question it opened (once), and the same press again when nothing at
+        all happened and the button names the only item of that name."""
+        used = self._ok_used
+        if used is None:
+            return True
+        rows = _rows(self._view)
+        if not used["dialog"] and any("button" in r and DIALOG_WAY_OUT.fullmatch(l) and (r, l) not in used["rows"] for r, l in rows):
+            return True
+        m = DELETE_LABEL.match(_one_line(label).strip().lower())
+        return bool(m and used["once"] and used["label"] == label and not PLAIN_DELETE.fullmatch(m.group(1).strip()) and rows == used["rows"])
+
+    def _spend_ok(self, label: str) -> None:
+        rows = _rows(self._last_view)
+        if self._ok_used is None:
+            same = sum((x.label or "").strip().lower() == label.strip().lower() for x in self._last_els.values())
+            self._ok_used = {"label": label, "rows": rows, "once": same == 1, "dialog": False}
+        elif rows != self._ok_used["rows"]:
+            self._ok_used["dialog"] = True
+
     def gate(self, cmd: str, args: list[str], confirmed: str) -> Optional[str]:
         """None = allowed; else the exact action that needs the user's OK."""
         if cmd in ("click", "ensure", "search") and args and args[0].isdigit():
@@ -1454,7 +1481,9 @@ class Lane:
             label = e.label if e else ""
             if RISKY.search(label or ""):
                 action = f"click {label}".strip()
-                return None if _covers(confirmed, label) else action
+                if not _covers(confirmed, label):
+                    return action
+                return None if self._ok_left(label) else f"{action} again"
         if cmd in ("type", "search") and len(args) >= 2:
             e = self.elements.get(int(args[0]))
             if _secret(e) and not (cmd == "search" and "secure" not in (e.role or "").lower() and re.search(r"\bsearch\b", e.label or "", re.I)):
@@ -1687,7 +1716,8 @@ class Lane:
             # click-happened rules above cannot see.
             if _stops_at_password(self._goal) and self._password_shown():
                 state = self._stop_state(res)
-            elif getattr(self, "_actions_at_state", -1) == res.actions and getattr(self, "_planner_state", ""):
+            elif getattr(self, "_actions_at_state", -1) == res.actions and getattr(self, "_planner_state", "") and not self._gone:
+                # (after a delete the page is read again below: the app may have taken it back while the planner was thinking)
                 state = self._planner_state     # nothing ran since the planner's read: judge that same screen
             else:
                 time.sleep(0.4)                 # actions ran in this reply: let the page update land, read again
@@ -1930,6 +1960,10 @@ class Lane:
             e0 = self._last_els[int(args[0])]
             name0 = re.sub(r"\s+", " ", self._hide(e0.label) or "")       # one line: page text must not look like a LOG line of its own
             tgt = f" [{name0[:70]}{' · ' + self._hide(e0.meta) if getattr(e0, 'meta', '') else ''}]"   # views/channel kept in LOG
+        if cmd == "click" and (ok or changed) and args and args[0].isdigit() and int(args[0]) in self._last_els:
+            pressed = self._last_els[int(args[0])].label or ""
+            if RISKY.search(pressed):
+                self._spend_ok(pressed)
         notes += self._watch_delete(cmd, args, ok, changed)
         msg = self._hide(msg)
         note = f": {msg[:110]}" if ok and cmd in ("type", "go", "password", "select") and msg else ""
@@ -2283,7 +2317,12 @@ class Lane:
         gone = {" ".join(n.split()).casefold() for n in self._gone}
         lines = state.split("\n")
         ok = bool(step) and step <= gone <= task and now == self._after and not any(l.startswith(_verify.BACK_NOTE) for l in lines)
-        return "\n".join(l for l in lines if not l.startswith((_verify.GONE_NOTE, _verify.BACK_NOTE)) or ok and l in self._proofs)
+        if not ok:
+            return "\n".join(l for l in lines if not l.startswith((_verify.GONE_NOTE, _verify.BACK_NOTE)))
+        # An early "done" of the planner and its refusal are no evidence, but with them in the LOG 4 of 24 real deletes were refused.
+        end = lines.index("ELEMENTS:") if "ELEMENTS:" in lines else len(lines)
+        return "\n".join(l for i, l in enumerate(lines) if not (l.startswith(_verify.GONE_NOTE) and l not in self._proofs)
+                         and not (i < end and re.match(r"done\b.*  -> n", l)))
 
     def _watch_delete(self, cmd: str, args: list, ok: bool, changed: bool) -> list:
         """Notes for the LOG when the code saw an item leave the page because of a delete click, or saw it come back.
@@ -2306,7 +2345,9 @@ class Lane:
                 elif PLAIN_DELETE.fullmatch(name):         # a toolbar button: it acts on the item picked just before
                     name = self._picked
                 self._picked = ""
-                if name and listed(name, was):
+                if sum(l == name for _, l in was) > 1:
+                    self._twins.add(name)
+                if name and name not in self._twins and listed(name, was):
                     self._deleting = (name, was)
                 elif not self._deleting:
                     return notes

@@ -127,6 +127,9 @@ def _handle(args, **kw):
            "note": "final_view is a fresh read of the window after the last step; use it as the evidence"}
     if res.status == "declined":
         out["next"] = "Tell the user it was not done. Don't retry it another way."
+    if res.status == "needs_confirmation" and approval and approval["approved"]:
+        out["next"] = (f"Stopped before '{res.confirm_action}': his OK covers one press, and this needs a new one (often a second item of the "
+                       "same name). Look at final_view, tell the user what is done and what is left, and go on only if he wants it.")
     return json.dumps(out, ensure_ascii=False)
 
 
