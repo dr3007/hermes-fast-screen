@@ -48,14 +48,14 @@ Delete tasks, 26 December 2026. The first model's monthly allowance ran out on 2
 on which other cards were on the board (20/20 accepted on one board, 2/20 on another), not on the text format of the screen driver.
 
 Now the code itself compares the page right before the delete click with the page right after it, and again at "done". The delete counts as
-seen only if nothing but the item and its own controls went, nothing new came (a late error is a new line), and the task is one
-delete that names exactly this item: "Omar" is not "Omar Khan". Only then does the second model use its delete rules. In every other
-case it uses the old rules and gets the text without the proof.
+seen only if nothing but the item and its own controls went, nothing new came (a late error is a new line), and the task has one
+fixed form: `Delete the card "Old notes" from the board.`, in English or Arabic, with every name in quotes and nothing else in it. Only
+then does the second model use its delete rules. In every other case it uses the old rules and gets the text without the proof.
 
 | end to end, approved delete | reported as done |
 |---|---|
 | before | 0/6 |
-| now | 16/16, each with the proof below |
+| now | 8/8, each with the proof below |
 
 | screens (`./hrun bench/probe_done_delete.py <n> <group>`) | real deletes accepted | failed ones accepted |
 |---|---|---|
@@ -64,13 +64,13 @@ case it uses the old rules and gets the text without the proof.
 | `1 random`: 60 made-up boards | 60/60 | 0/114 |
 
 The probe writes the log line from one screen, so it assumes that the code found the proof; the code's part is tested in
-`tests/test_lane_offline.py`. Real deletes that can still be reported as failed: when the task asks for anything besides the delete or
-does not name the item exactly, when more than the item changes on the page (a mail list with a preview pane, a clock), and when the
-item has other text of its own. Not seen: an error that comes after "done", or one that the planner closed with OK. A few runs
+`tests/test_lane_offline.py`. Real deletes that can still be reported as failed: when the task is worded in
+any other way (no quotes, a named board or column, a condition, a second job), when more than the item changes on the page (a mail list
+with a preview pane, a clock), and when the item has other text of its own. Not seen: an error that comes after "done", or one that the planner closed with OK. A few runs
 took 40 s instead of 10; the done-check was not the slow part.
 
 `search` in a box that already held text typed next to it ("steel routersteel router", 0/6 found) because a background cmd+a does
-nothing. It now replaces the text the way `type` does, or only presses Return when the text is already there: 15/15 found. A box with other
+nothing. It now replaces the text the way `type` does, or only presses Return when the text is already there: 19/19 found. A box with other
 text in it is cleared in the foreground, so the app comes to the front.
 
 ## Real sites

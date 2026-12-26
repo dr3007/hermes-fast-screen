@@ -27,7 +27,8 @@ SCHEMA = {
     "parameters": {
         "type": "object",
         "properties": {
-            "goal": {"type": "string", "description": "What to do, in plain words, including exact values to enter."},
+            "goal": {"type": "string", "description": "What to do, in plain words, including exact values to enter. "
+                     "Make a delete a task of its own with the exact name in quotes: Delete the card \"Old notes\"."},
             "app": {"type": "string", "description": "App name or window title to work in, e.g. 'Safari' or 'Iris Test Browser'."},
             "max_seconds": {"type": "integer", "description": "Time budget, default 150."},
         },

@@ -261,39 +261,32 @@ def _rows(view: str) -> list:
     return out
 
 
-# Does the task ask to delete exactly this item? "Omar" is not "Omar Khan": seen in review, the planner takes the nearest name when
-# the right one is missing. Unsure means no, and then the usual rules of the done-check apply.
-_ITEM = (r"(?:cards?|contacts?|tasks?|files?|folders?|notes?|messages?|e-?mails?|events?|items?|rows?|reminders?|conversations?|tags?|teams?|projects?"
-         r"|entry|entries|البطاقة|بطاقة|المهمة|مهمة|الملف|ملف|المجلد|مجلد|الملاحظة|ملاحظة|الرسالة|رسالة|جهة|الاتصال|اتصال|الموعد|موعد|العنصر|عنصر)")
-_DELETE_VERB = r"(?<!\w)(?:delete|remove|erase|trash|احذف|إحذف|امسح|حذف|مسح)(?!\w)"
-_TO_ITEM = re.compile(rf"(?:\s|,|،|\0|(?:the|this|my|and|also|both|called|named|titled|و|باسم|اسمها|اسمه|{_ITEM})(?!\w))*", re.I)
-_AFTER_ITEM = re.compile(rf"(?:\s+{_ITEM}(?!\w))?(?:\s+(?:from|in|on)\s+(?:the|my|this)\s+(?:[\w-]+\s+){{0,3}}?(?:board|list|app|window|page|column|calendar|inbox|contacts)(?!\w))?"
-                         r"(?:\s+please)?\s*(?:[.!?](?:\s|$)|$)", re.I)
-_KEEPS = re.compile(r"\b(?:except|keep|but|not|never|without|other than|apart from|leave|unless|instead)\b|n['’]t\b|إلا|الا |عدا|لا |بدون|دون|غير|سوى", re.I)
-_QUOTED = re.compile(r"\"([^\"\n]*)\"|“([^”\n]*)”|«([^»\n]*)»|(?<!\w)'([^'\n]*)'(?!\w)")
+# A task that is one delete and nothing else, with every name in quotes: Delete the card "Old notes" from the board.
+# This is the only form the delete proof is used for. It lists what may be there, not what may not: lists of words for a second job,
+# a condition or an exception always missed some, and without quotes "Meeting" passes for "Meeting notes".
+_KIND = (r"(?:cards?|contacts?|tasks?|files?|folders?|notes?|messages?|e-?mails?|events?|items?|rows?|reminders?|conversations?|tags?|teams?|projects?"
+         r"|(?:ال)?(?:بطاقة|بطاقات|مهمة|مهام|ملف|ملفات|مجلد|ملاحظة|ملاحظات|رسالة|رسائل|موعد|عنصر|تذكير)|جهة (?:ال)?اتصال)")
+# Only the app or window may have a name here. The code does not check on which board or column the item was, so a task that names
+# one ("from the Done column") gets the usual rules.
+_WINDOW = r"in\s+the\s+(?:(?!(?:window|app|browser)\b)[\w-]+\s+){0,3}(?:window|app|browser(?:\s+window)?),\s+"
+_FROM = r"\s+from\s+(?:the|my|this)\s+(?:board|list|calendar|inbox|page)|\s+من\s+(?:اللوحة|القائمة|الصفحة|التقويم)"
+_ONE_DELETE = re.compile(rf"(?:{_WINDOW})?(?:please\s+)?(?:(?:delete|remove|erase)\s+(?:the\s+)?|(?:احذف|امسح)\s+)(?:{_KIND}\s+)?"
+                         rf"(?P<names>\0(?:(?:,\s+|\s+and\s+|،\s+|\s+و\s?)(?:the\s+)?(?:{_KIND}\s+)?\0)*)"
+                         rf"(?:\s+{_KIND})?(?:{_FROM})?\s*[.!]?", re.I)
+_QUOTED = re.compile(r"\"([^\"\n]*)\"|“([^”\n]*)”|«([^»\n]*)»")
 
 
-# The whole task is one delete. With a second job in it ("and tell me how many are left") the proof of the delete made the check
-# accept a "done" with that job undone (3 of 8), so such a task gets the usual rules.
-_ONLY_DELETE = re.compile(rf"\s*(?:(?:in|on|from|في|من)\s[^,.;:،\0]{{1,60}}[,:،]?\s+)?(?:please\s+)?{_DELETE_VERB}[^.;:!?]*[.!?]?\s*", re.I)
-_SECOND_JOB = re.compile(r"\b(?:then|after|before|so that|to|tell|report|say|read|count|show|list me|copy|move|rename|add|create|open|close|turn|sort|send|reply|"
-                         r"save|write|type|check|find|search|set|change|edit|archive|make|put|mark|go|click|empty|log|sign)\b|ثم|وبعد|وأخبر|واخبر|وقل|وانقل|وأضف|واضف|وافتح", re.I)
-
-
-def _names_item(goal: str, name: str) -> bool:
-    flat = lambda s: _one_line(s or "").strip().casefold()
-    name, goal = flat(name), flat(goal)
-    plain = _QUOTED.sub("\0", goal)
-    if not name or _KEEPS.search(plain) or not _ONLY_DELETE.fullmatch(plain.replace(name, "\0")) \
-            or _SECOND_JOB.search(re.sub(r"\b(?:from|in|on)\s+(?:the|my|this)\b[^,.]*?\b(?:board|list|app|window|page|column|calendar|inbox|contacts)\b", " ",
-                                         plain.replace(name, "\0"))):
-        return False
-    asked = lambda before: any(_TO_ITEM.fullmatch(before[m.end():]) for m in re.finditer(_DELETE_VERB, before, re.I))
-    for m in _QUOTED.finditer(goal):
-        if flat(next(g for g in m.groups() if g is not None)).rstrip(".") == name.rstrip(".") and asked(_QUOTED.sub("\0", goal[:m.start()])):
-            return True
-    return any(asked(plain[:m.start()]) and _AFTER_ITEM.match(plain[m.end():])
-               for m in re.finditer(rf"(?<!\w){re.escape(name)}(?!\w)", plain))
+def _asked_deletes(goal: str) -> set:
+    """The names in a task of that form, else an empty set."""
+    goal = " ".join((goal or "").split()).casefold()
+    if len(goal) > 600 or "\0" in goal:
+        return set()
+    m = _ONE_DELETE.fullmatch(_QUOTED.sub("\0", goal))
+    if not m:
+        return set()
+    first = m.string[:m.start("names")].count("\0")
+    names = [next(g for g in q.groups() if g is not None).strip() for q in _QUOTED.finditer(goal)]
+    return set(names[first:first + m["names"].count("\0")])
 
 
 def _deleted_message(text: str, names) -> bool:
@@ -1829,7 +1822,7 @@ class Lane:
                 ok, msg = r.ok, r.message
             else:
                 ok, msg = self.type_into(el, args[1])
-                if not ok and ADDRESS.search(self.elements[el].label or "") and flat(args[1]) \
+                if not ok and "could not clear" not in (msg or "") and ADDRESS.search(self.elements[el].label or "") and flat(args[1]) \
                         and flat(self._field_text(el)).startswith(flat(args[1])):
                     ok = True                              # an address bar completes what was typed
             if ok:
@@ -2282,13 +2275,14 @@ class Lane:
 
     def _proved_state(self, state: str) -> str:
         """The state for the done-check. The "deleted" notes stay in it only while they are still proof at this moment: the page
-        is as it was right after the last delete (an error that came later is a new line), the task asks to delete exactly those
-        items, none came back, and the notes are the ones this code wrote. Otherwise the check gets the text without them."""
+        is as it was right after the last delete (an error that came later is a new line), the task is one delete of exactly
+        those items, none came back, and the notes are the ones this code wrote. Otherwise the check gets the text without them."""
         now = [r for r in _rows(self._view) if not _deleted_message(r[1], self._gone)]
-        goal = getattr(self, "_step", "") or self._goal or ""         # the user's words, not the text run_steps puts around a step
+        task = _asked_deletes(self._goal)                             # the user's words, not the text run_steps puts around a step
+        step = _asked_deletes(getattr(self, "_step", "") or self._goal)
+        gone = {" ".join(n.split()).casefold() for n in self._gone}
         lines = state.split("\n")
-        ok = bool(self._gone) and now == self._after and not any(l.startswith(_verify.BACK_NOTE) for l in lines) \
-            and not _KEEPS.search(_QUOTED.sub(" ", self._goal or "")) and all(_names_item(goal, n) for n in self._gone)
+        ok = bool(step) and step <= gone <= task and now == self._after and not any(l.startswith(_verify.BACK_NOTE) for l in lines)
         return "\n".join(l for l in lines if not l.startswith((_verify.GONE_NOTE, _verify.BACK_NOTE)) or ok and l in self._proofs)
 
     def _watch_delete(self, cmd: str, args: list, ok: bool, changed: bool) -> list:

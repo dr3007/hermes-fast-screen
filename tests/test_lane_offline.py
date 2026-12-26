@@ -556,6 +556,7 @@ def _():
             ln._picked = "old notes"
         ln.run_line("click 5", res, ""); b.els = page(*end); view = ln.observe()
         return sum(l.startswith(G) for l in ln._proved_state("LOG:\n" + "\n".join([*res.log, *forged]) + "\n\nELEMENTS:\n" + view).split("\n"))
+    assert proved(top, goal='Delete the cards "Old notes" and "Pay rent".') == 0 and proved(top, goal="Delete the card Old notes.") == 0
     assert proved(top) == 1 and proved((*top, "Deleted")) == 1 and proved((*top, "Delete"), button="Delete") == 1
     for late in ("Sync failed", "Something went wrong", "Retry", "You are offline", "Error", "تعذر الحفظ"):
         assert proved((*top, late)) == 0, late
@@ -566,22 +567,20 @@ def _():
     assert proved((*top, "Delete all"), button="Delete all") == 0
 
 
-@case("delete evidence: the task must ask to delete exactly that item")
+@case("delete evidence: only for a task that is one delete with the names in quotes")
 def _():
-    n = L._names_item
-    for goal, name in (('Delete the card "Old notes" from the board.', "old notes"), ("Delete the contact Omar Khan.", "omar khan"),
-                       ("Delete the Old notes card from the board", "old notes"), ("In the Test window, delete the card Old notes.", "old notes"),
-                       ('Delete the cards "Old notes" and "Renew domain".', "renew domain"), ("احذف البطاقة «ملاحظات قديمة»", "ملاحظات قديمة"),
-                       ("Please delete “Buy milk and eggs” from the To do list", "buy milk and eggs"), ("Delete row 12 in the Tasks list.", "12")):
-        assert n(goal, name), (goal, name)
-    for goal, name in (('Delete the card "Old notes archive" from the board.', "old notes"), ("Delete the contact Omar Khan.", "omar"),
-                       ("Delete the contact Omar Khan.", "khan"), ("Delete Rock and Roll", "rock"), ("Delete the tag b.", "a"), ("Delete row 12.", "1"),
-                       ('Delete all cards except "Old notes".', "old notes"), ('Delete "Renew domain" but keep "Old notes".', "old notes"),
-                       ('Delete "A" and rename "B" to "C".', "b"), ('Delete the card "A" from the column "Done".', "done"),
-                       ("Delete the note Meeting in Riyadh", "meeting"), ('Open "Results", then delete "Old notes".', "results"),
-                       ("Delete the card Old note.", "old notes"), ('Delete "Old notes" and tell me how many cards are left.', "old notes"),
-                       ('Delete "Old notes". Read out the number of cards.', "old notes"), ('Open the board. Delete "Old notes".', "old notes"), ("Delete all cards.", "old notes"), ("", "x"), ("Delete x", "")):
-        assert not n(goal, name), (goal, name)
+    a = L._asked_deletes
+    for goal, names in (('Delete the card "Old notes" from the board.', {"old notes"}), ("Please delete “Buy milk and eggs” from the list", {"buy milk and eggs"}),
+                        ('In the Iris Test Browser window, delete the card "Old notes" from the board.', {"old notes"}), ('Delete "Keep or Delete then Send".', {"keep or delete then send"}),
+                        ('Delete the cards "Old notes" and "Renew domain".', {"old notes", "renew domain"}), ("احذف البطاقة «ملاحظات قديمة»", {"ملاحظات قديمة"}),
+                        ('Remove the "Old notes" card.', {"old notes"})):
+        assert a(goal) == names, (goal, a(goal))
+    for goal in ("Delete the contact Omar Khan.", "Delete the card Meeting notes from the board.", "Delete the task Remove old files", "احذف الملف ملف المبيعات",
+                 'Delete "A" and tell me how many are left.', 'Delete "A". Read the number of cards.', 'احذف البطاقة "A" وأرسل لي القائمة', 'احذف "A" إذا كانت قديمة',
+                 'Delete all cards except "A".', 'Delete "A" but keep "B".', 'Delete "A" and rename "B" to "C".', 'Delete "A" if "B" exists.', 'If "A" is old, delete "A".',
+                 'Delete "A" once the backup is finished.', "Delete 'A'.", 'Delete the card under "A".', 'Do not delete "A".', 'Delete "A" twice', 'Delete the card "Say "hi" now"',
+                 'Delete "A" from the board when the list is empty', 'Delete "A" or "B"', 'Delete the first card.', "", 'Delete "A" from the Done column.', 'Delete "A" from the "Done" list', 'Delete "A" from the Home board', 'In the Home list, delete "A".', 'Delete ' + '"A", ' * 200 + '"A"'):
+        assert a(goal) == set(), (goal, a(goal))
 
 
 @case("search: only the very same text is left as it is; a password field goes to the user; an address bar may complete")
@@ -595,6 +594,8 @@ def _():
     for label, want in (("Address bar", ["return"]), ("Search products", [])):
         did.clear(); ln.observe(); ln.elements[1].label = label
         ln.run_line('search 1 "wiki"', res, ""); assert did == want, (label, did)
+    ln.type_into = lambda el, text: (False, "could not clear the field; it still shows 'wikipedia.org'"); did.clear()
+    ln.observe(); ln.elements[1].label = "Address bar"; ln.run_line('search 1 "wiki"', res, ""); assert did == [], did      # old text: no Return
     ln.elements = {1: E(1, "AXSecureTextField", "Password"), 2: E(2, "AXTextField", "Search")}
     assert gate("search", ["1", "hunter2"], "") and not gate("search", ["2", "steel"], "")
 

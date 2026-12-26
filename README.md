@@ -49,9 +49,9 @@ Bot Screen lease, and the agent falls back to normal computer use when the lane 
   fail does "done" pass unchecked. One other use: when the task says to stop at the password and the planner asks for
   it there, the run ends as done if code finds every value entered and the check agrees. Otherwise the question
   reaches you. With the check on, a flaky shop test went from 7/11 to 17/17. A delete is
-  judged by its own rules, but only when the task is one delete that names the item exactly (put the name in quotes), the code
-  saw the click take that item off the page, and at "done" the page is still the same with nothing new on it, such as an
-  error. Anything else gets the usual rules, which can call a delete failed although it worked.
+  judged by its own rules, but only when the task is a single delete with the name in quotes (`Delete the card "Old notes" from
+  the board.`), the code saw the click take that item off the page, and at "done" the page is still the same with nothing new
+  on it, such as an error. Anything else gets the usual rules, which can call a delete failed although it worked.
 - **Safety.** Delete / remove / pay / buy / send / post / sign-out / password steps are held. The tool itself raises
   Hermes's human approval prompt with the exact action. The calling model has no parameter to approve anything.
   No answer, a "no", or nobody present (cron, `-q`) means `declined`. A "yes" unlocks that one element once.
